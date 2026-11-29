@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -165,4 +165,42 @@ export function simulate(reviewer, agent, attempts, vars = {}) {
     if (outcome === 'failure' && !step.continueOnError) context.failed = true;
   }
   return { ran, logged, models, findings, failed: context.failed, left: attempts.length };
+}
+
+const stub = `import { appendFileSync } from 'node:fs';
+const answers = JSON.parse(process.env.STUB_ANSWERS);
+const log = (entry) => appendFileSync(process.env.STUB_CALLS, JSON.stringify(entry) + '\\n');
+globalThis.setTimeout = (fn, ms) => {
+  log({ wait: ms });
+  return setImmediate(fn);
+};
+let calls = 0;
+globalThis.fetch = async (url, init = {}) => {
+  const answer = answers[Math.min(calls, answers.length - 1)];
+  calls += 1;
+  log({ url: String(url), authorization: init.headers?.authorization, signal: init.signal instanceof AbortSignal });
+  if (answer.error) throw new Error(answer.error);
+  return Response.json(answer.body ?? null, { status: answer.status ?? 200 });
+};
+`;
+
+export function fetchStub(dir, answers) {
+  const file = join(dir, 'fetch-stub.mjs');
+  const calls = join(dir, 'fetch-calls');
+  writeFileSync(file, stub);
+  writeFileSync(calls, '');
+  return {
+    env: {
+      NODE_OPTIONS: `--import=${file}`,
+      STUB_ANSWERS: JSON.stringify(answers),
+      STUB_CALLS: calls,
+      GITHUB_API_URL: 'https://api.test',
+      GITHUB_REPOSITORY: 'o/r',
+    },
+    calls: () =>
+      readFileSync(calls, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+  };
 }
