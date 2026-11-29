@@ -113,8 +113,12 @@ function runDeploy(written, options = {}) {
     DEPLOY: command ?? 'printf %s "$WRITTEN" >> "$GITHUB_OUTPUT"; exit "$CODE"',
   });
   const envText = read(envFile) ?? '';
+  let envBytes;
+  try {
+    envBytes = readFileSync(envFile);
+  } catch {}
   const handed = outputs(envText, windows)[variable.toLowerCase()];
-  return { ...result, file: read(output), envText, handed, temp };
+  return { ...result, file: read(output), envText, envBytes, handed, temp };
 }
 
 function runPublish(env = {}, extra = {}) {
@@ -568,5 +572,83 @@ test('an output file with a UTF-16 or UTF-32 byte order mark gives no link', () 
     assert.equal(result.deployed.status, 0, result.deployed.stderr);
     assert.equal(result.rawText, '', String(at));
     assert.equal(result.value, '', String(at));
+  }
+});
+
+function wide(text) {
+  const le16 = Buffer.from(text, 'utf16le');
+  const be16 = Buffer.from(le16).swap16();
+  const le32 = Buffer.alloc(text.length * 4);
+  for (let at = 0; at < text.length; at += 1) le32.writeUInt32LE(text.charCodeAt(at), at * 4);
+  const be32 = Buffer.from(le32).swap32();
+  return [
+    ['UTF-16LE', Buffer.concat([Buffer.from([0xff, 0xfe]), le16])],
+    ['UTF-16BE', Buffer.concat([Buffer.from([0xfe, 0xff]), be16])],
+    ['UTF-32LE', Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), le32])],
+    ['UTF-32BE', Buffer.concat([Buffer.from([0, 0, 0xfe, 0xff]), be32])],
+  ];
+}
+
+test('an env file with a UTF-16 or UTF-32 byte order mark stays unchanged and gives no link', () => {
+  for (const [name, bytes] of wide('EARLY=1\n')) {
+    for (const code of [0, 4]) {
+      const label = `${name} ${code}`;
+      const result = pipeline('url=https://example.test/a?x=1\n', { code, envBefore: bytes });
+      assert.equal(result.deployed.status, code, label);
+      assert.ok(result.deployed.envBytes.equals(bytes), label);
+      assert.equal(result.deployed.handed, undefined, label);
+      assert.deepEqual(result.raw, [], label);
+      assert.deepEqual(result.left, [], label);
+      assert.equal(result.value, '', label);
+      assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
+    }
+  }
+});
+
+test('an env file with a UTF-8 byte order mark still gets the handover', () => {
+  for (const envBefore of ['\uFEFFEARLY=1\n', '\uFEFFEARLY=1']) {
+    const result = pipeline('url=https://example.test/a?x=1\n', { code: 0, envBefore });
+    assert.equal(result.raw.length, 1, JSON.stringify(envBefore));
+    const file = join(result.temp, result.raw[0]);
+    assert.equal(result.deployed.envText, `\uFEFFEARLY=1\n${variable}=${file}\n`);
+    assert.equal(outputs(result.deployed.envText).early, '1');
+    assert.equal(result.deployed.handed, file);
+    assert.equal(result.value, 'https://example.test/a');
+    assert.deepEqual(result.left, []);
+  }
+});
+
+test('a failed deploy whose command hands over its own url file publishes only scheme, host and path', () => {
+  const own = join(scratch(), 'own');
+  writeFileSync(own, 'https://u:p@example.test/p?k=v#f');
+  const command = `printf '%s=%s\\n' ${variable} '${own}' >> "$GITHUB_ENV"; exit 1`;
+  const result = pipeline('', { command });
+  assert.equal(result.deployed.status, 1, result.deployed.stderr);
+  assert.equal(result.deployed.handed, own);
+  assert.equal(result.published.status, 0, result.published.stderr);
+  assert.doesNotMatch(result.published.file, /k=v|#f|u:p/);
+  if (result.value) {
+    const url = new URL(result.value);
+    assert.equal(`${url.protocol}//${url.host}${url.pathname}`, result.value);
+    assert.equal(url.username + url.password + url.search + url.hash, '');
+    assert.equal(result.value, 'https://example.test/p');
+  }
+});
+
+test('an IDN or non-canonical IPv4 host is published canonical, without userinfo, query or fragment', () => {
+  const rows = [
+    ['https://bücher.example/p?k=v#f', 'https://xn--bcher-kva.example/p'],
+    ['https://u:p@BÜCHER.example:443/p?k=v', 'https://xn--bcher-kva.example/p'],
+    ['http://0x7f.1/p?k=v#f', 'http://127.0.0.1/p'],
+    ['http://2130706433/p#f', 'http://127.0.0.1/p'],
+    ['http://u:p@0177.0.0.01:80/p?k=v', 'http://127.0.0.1/p'],
+  ];
+  for (const [raw, cleaned] of rows) {
+    const file = join(scratch(), 'raw');
+    writeFileSync(file, raw);
+    const result = runPublish({ [variable]: file });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.file, `url=${cleaned}\n`, raw);
+    assert.equal(read(file), undefined, raw);
   }
 });

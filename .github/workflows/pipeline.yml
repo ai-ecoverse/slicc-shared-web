@@ -421,18 +421,22 @@ jobs:
             if [ -n "$file" ]; then
               chmod 600 "$file" || true
               URL_FILE="$file" node --input-type=module <<'EOF' || true
-          import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+          import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
           const { GITHUB_ENV, GITHUB_OUTPUT, RUNNER_OS, URL_FILE } = process.env;
-          const parse = () => {
-            let bytes = Buffer.alloc(0);
+          const bytesOf = (path) => {
             try {
-              bytes = readFileSync(GITHUB_OUTPUT);
-            } catch {}
-            const wide =
-              (bytes[0] === 0xff && bytes[1] === 0xfe) ||
-              (bytes[0] === 0xfe && bytes[1] === 0xff) ||
-              (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff);
-            if (wide) return '';
+              return readFileSync(path);
+            } catch {
+              return Buffer.alloc(0);
+            }
+          };
+          const wide = (bytes) =>
+            (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+            (bytes[0] === 0xfe && bytes[1] === 0xff) ||
+            (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff);
+          const parse = () => {
+            const bytes = bytesOf(GITHUB_OUTPUT);
+            if (wide(bytes)) return '';
             let text = bytes.toString('utf8');
             if (text.startsWith('\uFEFF')) text = text.slice(1);
             const lines = text
@@ -458,13 +462,14 @@ jobs:
             return raw;
           };
           try {
-            writeFileSync(URL_FILE, parse(), { mode: 0o600 });
-            let env = '';
-            try {
-              env = readFileSync(GITHUB_ENV, 'utf8');
-            } catch {}
-            const separator = env && !env.endsWith('\n') ? '\n' : '';
-            appendFileSync(GITHUB_ENV, `${separator}SLICC_PIPELINE_ENVIRONMENT_URL_FILE=${URL_FILE}\n`);
+            const env = bytesOf(GITHUB_ENV);
+            if (wide(env)) {
+              rmSync(URL_FILE, { force: true });
+            } else {
+              writeFileSync(URL_FILE, parse(), { mode: 0o600 });
+              const separator = env.length && env[env.length - 1] !== 0x0a ? '\n' : '';
+              appendFileSync(GITHUB_ENV, `${separator}SLICC_PIPELINE_ENVIRONMENT_URL_FILE=${URL_FILE}\n`);
+            }
           } catch {}
           EOF
             fi
