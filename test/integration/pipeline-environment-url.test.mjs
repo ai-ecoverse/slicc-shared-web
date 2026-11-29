@@ -113,6 +113,7 @@ function runDeploy(written, options = {}) {
     WRITTEN: written,
     CODE: String(code),
     DEPLOY: command ?? 'printf %s "$WRITTEN" >> "$GITHUB_OUTPUT"; exit "$CODE"',
+    ...options.extraEnv,
   });
   if (options.envMode !== undefined) chmodSync(envFile, 0o600);
   const envText = read(envFile) ?? '';
@@ -635,6 +636,50 @@ test('an env file that cannot be read keeps the exit status and gives no handove
       assert.equal(result.deployed.handed, undefined, label);
       assert.deepEqual(result.raw, [], label);
       assert.deepEqual(result.left, [], label);
+      assert.equal(result.value, '', label);
+      assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
+    }
+  }
+});
+
+test('an env file that cannot be appended to keeps the exit status and leaves no url', (t) => {
+  const stub = join(scratch(), 'append-fails.mjs');
+  writeFileSync(
+    stub,
+    [
+      "import fs from 'node:fs';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'const real = fs.appendFileSync;',
+      'fs.appendFileSync = (path, data, ...rest) => {',
+      '  if (path === process.env.GITHUB_ENV) {',
+      '    real(path, data, ...rest);',
+      "    throw Object.assign(new Error('no space'), { code: 'ENOSPC' });",
+      '  }',
+      '  return real(path, data, ...rest);',
+      '};',
+      'syncBuiltinESMExports();',
+      '',
+    ].join('\n')
+  );
+  const states = [['failing append', { extraEnv: { NODE_OPTIONS: `--import=${stub}` } }]];
+  if (process.getuid?.() === 0) t.diagnostic('read-only env file skipped as root');
+  else states.push(['read-only', { envMode: 0o400 }]);
+  for (const [name, state] of states) {
+    for (const code of [0, 5]) {
+      const label = `${name} ${code}`;
+      const result = pipeline('url=https://example.test/a?x=1\n', {
+        code,
+        envBefore: 'EARLY=1\n',
+        ...state,
+      });
+      assert.equal(result.deployed.status, code, label);
+      if (state.envMode) {
+        assert.equal(result.deployed.envText, 'EARLY=1\n', label);
+        assert.equal(result.deployed.handed, undefined, label);
+      }
+      assert.deepEqual(result.raw, [], label);
+      assert.deepEqual(result.left, [], label);
+      assert.equal(result.rawText, undefined, label);
       assert.equal(result.value, '', label);
       assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
     }

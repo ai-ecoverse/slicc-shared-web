@@ -486,7 +486,9 @@ jobs:
               const separator = env.length && env[env.length - 1] !== 0x0a ? '\n' : '';
               appendFileSync(GITHUB_ENV, `${separator}SLICC_PIPELINE_ENVIRONMENT_URL_FILE=${URL_FILE}\n`);
             }
-          } catch {}
+          } catch {
+            discard();
+          }
           EOF
             fi
           fi
