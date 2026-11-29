@@ -421,7 +421,7 @@ jobs:
             if [ -n "$file" ]; then
               chmod 600 "$file" || true
               URL_FILE="$file" node --input-type=module <<'EOF' || true
-          import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+          import { appendFileSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
           const { GITHUB_ENV, GITHUB_OUTPUT, RUNNER_OS, URL_FILE } = process.env;
           const bytesOf = (path) => {
             try {
@@ -461,10 +461,26 @@ jobs:
             }
             return raw;
           };
-          try {
-            const env = bytesOf(GITHUB_ENV);
-            if (wide(env)) {
+          const envBytes = () => {
+            try {
+              return readFileSync(GITHUB_ENV);
+            } catch (error) {
+              return error?.code === 'ENOENT' ? Buffer.alloc(0) : null;
+            }
+          };
+          const discard = () => {
+            try {
               rmSync(URL_FILE, { force: true });
+              return;
+            } catch {}
+            try {
+              truncateSync(URL_FILE, 0);
+            } catch {}
+          };
+          try {
+            const env = envBytes();
+            if (!env || wide(env)) {
+              discard();
             } else {
               writeFileSync(URL_FILE, parse(), { mode: 0o600 });
               const separator = env.length && env[env.length - 1] !== 0x0a ? '\n' : '';

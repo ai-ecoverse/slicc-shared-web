@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -101,7 +102,8 @@ function runDeploy(written, options = {}) {
   const envFile = join(dir, 'env');
   writeFileSync(output, before);
   if (options.envDirectory) mkdirSync(envFile);
-  else writeFileSync(envFile, envBefore);
+  else if (!options.envMissing) writeFileSync(envFile, envBefore);
+  if (options.envMode !== undefined) chmodSync(envFile, options.envMode);
   const result = step(deploy.run, {
     PATH: options.path ?? process.env.PATH,
     GITHUB_OUTPUT: output,
@@ -112,13 +114,14 @@ function runDeploy(written, options = {}) {
     CODE: String(code),
     DEPLOY: command ?? 'printf %s "$WRITTEN" >> "$GITHUB_OUTPUT"; exit "$CODE"',
   });
+  if (options.envMode !== undefined) chmodSync(envFile, 0o600);
   const envText = read(envFile) ?? '';
   let envBytes;
   try {
     envBytes = readFileSync(envFile);
   } catch {}
   const handed = outputs(envText, windows)[variable.toLowerCase()];
-  return { ...result, file: read(output), envText, envBytes, handed, temp };
+  return { ...result, file: read(output), envText, envBytes, envFile, handed, temp };
 }
 
 function runPublish(env = {}, extra = {}) {
@@ -618,6 +621,42 @@ test('an env file with a UTF-8 byte order mark still gets the handover', () => {
   }
 });
 
+test('an env file that cannot be read keeps the exit status and gives no handover', (t) => {
+  const states = [['a directory', { envDirectory: true }]];
+  if (process.getuid?.() === 0) t.diagnostic('write-only env file skipped as root');
+  else states.push(['write-only', { envMode: 0o200, envBefore: 'EARLY=1\n' }]);
+  for (const [name, state] of states) {
+    for (const code of [0, 5]) {
+      const label = `${name} ${code}`;
+      const result = pipeline('url=https://example.test/a?x=1\n', { code, ...state });
+      assert.equal(result.deployed.status, code, label);
+      if (state.envDirectory) assert.deepEqual(readdirSync(result.deployed.envFile), [], label);
+      else assert.equal(result.deployed.envText, 'EARLY=1\n', label);
+      assert.equal(result.deployed.handed, undefined, label);
+      assert.deepEqual(result.raw, [], label);
+      assert.deepEqual(result.left, [], label);
+      assert.equal(result.value, '', label);
+      assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
+    }
+  }
+});
+
+test('a missing or empty env file gets the handover', () => {
+  for (const [name, state, before] of [
+    ['missing', { envMissing: true }, ''],
+    ['empty', { envBefore: '' }, ''],
+    ['ordinary', { envBefore: 'EARLY=1\n' }, 'EARLY=1\n'],
+  ]) {
+    const result = pipeline('url=https://example.test/a?x=1\n', { code: 0, ...state });
+    assert.equal(result.raw.length, 1, name);
+    const file = join(result.temp, result.raw[0]);
+    assert.equal(result.deployed.envText, `${before}${variable}=${file}\n`, name);
+    assert.equal(result.deployed.handed, file, name);
+    assert.equal(result.value, 'https://example.test/a', name);
+    assert.deepEqual(result.left, [], name);
+  }
+});
+
 test('a failed deploy whose command hands over its own url file publishes only scheme, host and path', () => {
   const own = join(scratch(), 'own');
   writeFileSync(own, 'https://u:p@example.test/p?k=v#f');
@@ -627,12 +666,7 @@ test('a failed deploy whose command hands over its own url file publishes only s
   assert.equal(result.deployed.handed, own);
   assert.equal(result.published.status, 0, result.published.stderr);
   assert.doesNotMatch(result.published.file, /k=v|#f|u:p/);
-  if (result.value) {
-    const url = new URL(result.value);
-    assert.equal(`${url.protocol}//${url.host}${url.pathname}`, result.value);
-    assert.equal(url.username + url.password + url.search + url.hash, '');
-    assert.equal(result.value, 'https://example.test/p');
-  }
+  assert.equal(result.value, 'https://example.test/p');
 });
 
 test('an IDN or non-canonical IPv4 host is published canonical, without userinfo, query or fragment', () => {
