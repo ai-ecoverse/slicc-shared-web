@@ -414,36 +414,55 @@ jobs:
         env:
           DEPLOY: ${{ inputs.deploy }}
         run: |
-          bash -eo pipefail -c "$DEPLOY"
-          node --input-type=module <<'EOF'
+          status=0
+          bash -eo pipefail -c "$DEPLOY" || status=$?
+          DEPLOY_STATUS=$status node --input-type=module <<'EOF'
           import { appendFileSync, readFileSync } from 'node:fs';
-          const { GITHUB_OUTPUT } = process.env;
-          const lines = readFileSync(GITHUB_OUTPUT, 'utf8').split(/\r?\n/);
-          let raw = '';
-          for (let at = 0; at < lines.length; at += 1) {
-            const line = lines[at];
-            const equals = line.indexOf('=');
-            const heredoc = line.indexOf('<<');
-            if (equals >= 0 && (heredoc < 0 || equals < heredoc)) {
-              if (line.slice(0, equals) === 'url') raw = line.slice(equals + 1);
-            } else if (heredoc >= 0) {
-              const end = lines.indexOf(line.slice(heredoc + 2), at + 1);
-              if (end < 0) break;
-              if (line.slice(0, heredoc) === 'url') raw = lines.slice(at + 1, end).join('\n');
-              at = end;
+          const { GITHUB_OUTPUT, DEPLOY_STATUS } = process.env;
+          const limit = 2048;
+          let text = '';
+          try {
+            text = readFileSync(GITHUB_OUTPUT, 'utf8');
+          } catch {}
+          const read = () => {
+            const lines = text.split('\n');
+            let raw = '';
+            for (let at = 0; at < lines.length; at += 1) {
+              const line = lines[at];
+              const equals = line.indexOf('=');
+              const heredoc = line.indexOf('<<');
+              if (equals >= 0 && (heredoc < 0 || equals < heredoc)) {
+                if (line.slice(0, equals).toLowerCase() === 'url') raw = line.slice(equals + 1);
+              } else if (heredoc >= 0) {
+                const end = lines.indexOf(line.slice(heredoc + 2), at + 1);
+                if (end < 0) return '';
+                if (line.slice(0, heredoc).toLowerCase() === 'url') raw = lines.slice(at + 1, end).join('\n');
+                at = end;
+              }
             }
-          }
-          const cleaned = (() => {
+            return raw;
+          };
+          const clean = () => {
+            if (DEPLOY_STATUS !== '0') return '';
+            const raw = read();
+            if (!raw || raw.length > limit || /[\u0000-\u001f\u007f-\u009f]/.test(raw)) return '';
             try {
               const url = new URL(raw);
               if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) return '';
-              return `${url.protocol}//${url.host}${url.pathname}`;
+              const cleaned = `${url.protocol}//${url.host}${url.pathname}`;
+              return cleaned.length > limit ? '' : cleaned;
             } catch {
               return '';
             }
-          })();
-          appendFileSync(GITHUB_OUTPUT, `environment-url=${cleaned}\n`);
+          };
+          let cleaned = '';
+          try {
+            cleaned = clean();
+          } catch {}
+          const separator = text && !text.endsWith('\n') ? '\n' : '';
+          appendFileSync(GITHUB_OUTPUT, `${separator}environment-url=${cleaned}\n`);
           EOF
+          exit "$status"
 
   test:
     needs: [lint, deploy]
