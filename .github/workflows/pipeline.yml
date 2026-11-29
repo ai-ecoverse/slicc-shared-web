@@ -379,7 +379,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment:
       name: staging
-      url: ${{ steps.deploy.outputs.url }}
+      url: ${{ steps.publish.outputs.url }}
     permissions:
       contents: read
       id-token: write
@@ -413,7 +413,143 @@ jobs:
         name: Deploy to staging
         env:
           DEPLOY: ${{ inputs.deploy }}
-        run: bash -eo pipefail -c "$DEPLOY"
+        run: |
+          status=0
+          bash -eo pipefail -c "$DEPLOY" || status=$?
+          if [ "$status" = 0 ]; then
+            file=$(mktemp "$RUNNER_TEMP/environment-url.XXXXXXXXXX" 2> /dev/null) || file=''
+            if [ -n "$file" ]; then
+              chmod 600 "$file" || true
+              URL_FILE="$file" node --input-type=module <<'EOF' || true
+          import { appendFileSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+          const { GITHUB_ENV, GITHUB_OUTPUT, RUNNER_OS, URL_FILE } = process.env;
+          const bytesOf = (path) => {
+            try {
+              return readFileSync(path);
+            } catch {
+              return Buffer.alloc(0);
+            }
+          };
+          const wide = (bytes) =>
+            (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+            (bytes[0] === 0xfe && bytes[1] === 0xff) ||
+            (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff);
+          const parse = () => {
+            const bytes = bytesOf(GITHUB_OUTPUT);
+            if (wide(bytes)) return '';
+            let text = bytes.toString('utf8');
+            if (text.startsWith('\uFEFF')) text = text.slice(1);
+            const lines = text
+              .split('\n')
+              .map((line, at, all) => (RUNNER_OS === 'Windows' && at < all.length - 1 && line.endsWith('\r') ? line.slice(0, -1) : line));
+            let raw = '';
+            for (let at = 0; at < lines.length; at += 1) {
+              const line = lines[at];
+              if (!line) continue;
+              const equals = line.indexOf('=');
+              const heredoc = line.indexOf('<<');
+              if (equals >= 0 && (heredoc < 0 || equals < heredoc)) {
+                if (equals === 0) break;
+                if (line.slice(0, equals).toLowerCase() === 'url') raw = line.slice(equals + 1);
+                continue;
+              }
+              if (heredoc <= 0 || heredoc + 2 === line.length) break;
+              const end = lines.indexOf(line.slice(heredoc + 2), at + 1);
+              if (end < 0) break;
+              if (line.slice(0, heredoc).toLowerCase() === 'url') raw = lines.slice(at + 1, end).join('\n');
+              at = end;
+            }
+            return raw;
+          };
+          const envBytes = () => {
+            try {
+              return readFileSync(GITHUB_ENV);
+            } catch (error) {
+              return error?.code === 'ENOENT' ? Buffer.alloc(0) : null;
+            }
+          };
+          const discard = () => {
+            try {
+              rmSync(URL_FILE, { force: true });
+              return;
+            } catch {}
+            try {
+              truncateSync(URL_FILE, 0);
+            } catch {}
+          };
+          try {
+            const env = envBytes();
+            if (!env || wide(env)) {
+              discard();
+            } else {
+              writeFileSync(URL_FILE, parse(), { mode: 0o600 });
+              const separator = env.length && env[env.length - 1] !== 0x0a ? '\n' : '';
+              try {
+                appendFileSync(GITHUB_ENV, `${separator}SLICC_PIPELINE_ENVIRONMENT_URL_FILE=${URL_FILE}\n`);
+              } catch (error) {
+                try {
+                  truncateSync(GITHUB_ENV, env.length);
+                } catch {}
+                throw error;
+              }
+            }
+          } catch {
+            discard();
+          }
+          EOF
+            fi
+          fi
+          exit "$status"
+
+      - id: publish
+        name: Publish the environment url
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          node --input-type=module <<'EOF'
+          import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, rmSync } from 'node:fs';
+          const { GITHUB_OUTPUT, SLICC_PIPELINE_ENVIRONMENT_URL_FILE: file } = process.env;
+          const limit = 2048;
+          let raw = '';
+          let owned = false;
+          try {
+            if (file) {
+              const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+              try {
+                const stat = fstatSync(fd);
+                owned = stat.isFile() && stat.uid === (process.getuid?.() ?? stat.uid);
+                if (owned) raw = readFileSync(fd, 'utf8');
+              } finally {
+                closeSync(fd);
+              }
+            }
+          } catch {
+            raw = '';
+          }
+          try {
+            if (owned) rmSync(file, { force: true });
+          } catch {}
+          const clean = () => {
+            if (!raw || raw.length > limit || /[\u0000-\u001f\u007f-\u009f]/.test(raw)) return '';
+            try {
+              const url = new URL(raw);
+              if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) return '';
+              const cleaned = `${url.protocol}//${url.host}${url.pathname}`;
+              return cleaned.length > limit ? '' : cleaned;
+            } catch {
+              return '';
+            }
+          };
+          let cleaned = '';
+          try {
+            cleaned = clean();
+          } catch {}
+          try {
+            appendFileSync(GITHUB_OUTPUT, `url=${cleaned}\n`);
+          } catch {}
+          EOF
+          exit 0
 
   test:
     needs: [lint, deploy]
