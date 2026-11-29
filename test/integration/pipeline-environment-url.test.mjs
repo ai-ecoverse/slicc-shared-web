@@ -104,7 +104,7 @@ function runDeploy(written, options = {}) {
   if (options.envDirectory) mkdirSync(envFile);
   else if (!options.envMissing) writeFileSync(envFile, envBefore);
   if (options.envMode !== undefined) chmodSync(envFile, options.envMode);
-  const result = step(deploy.run, {
+  const stepEnv = {
     PATH: options.path ?? process.env.PATH,
     GITHUB_OUTPUT: output,
     GITHUB_ENV: envFile,
@@ -114,7 +114,9 @@ function runDeploy(written, options = {}) {
     CODE: String(code),
     DEPLOY: command ?? 'printf %s "$WRITTEN" >> "$GITHUB_OUTPUT"; exit "$CODE"',
     ...options.extraEnv,
-  });
+  };
+  if (options.envUnset) delete stepEnv.GITHUB_ENV;
+  const result = step(deploy.run, stepEnv);
   if (options.envMode !== undefined) chmodSync(envFile, 0o600);
   const envText = read(envFile) ?? '';
   let envBytes;
@@ -673,13 +675,54 @@ test('an env file that cannot be appended to keeps the exit status and leaves no
         ...state,
       });
       assert.equal(result.deployed.status, code, label);
-      if (state.envMode) {
-        assert.equal(result.deployed.envText, 'EARLY=1\n', label);
-        assert.equal(result.deployed.handed, undefined, label);
-      }
+      assert.equal(result.deployed.envText, 'EARLY=1\n', label);
+      assert.equal(result.deployed.handed, undefined, label);
       assert.deepEqual(result.raw, [], label);
       assert.deepEqual(result.left, [], label);
       assert.equal(result.rawText, undefined, label);
+      assert.equal(result.value, '', label);
+      assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
+    }
+  }
+});
+
+test('a partial append is cut back, and an unset env file hands nothing over', () => {
+  const stub = join(scratch(), 'append-partial.mjs');
+  writeFileSync(
+    stub,
+    [
+      "import fs from 'node:fs';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'const real = fs.appendFileSync;',
+      'fs.appendFileSync = (path, data, ...rest) => {',
+      '  if (path === process.env.GITHUB_ENV) {',
+      `    real(path, '${variable.slice(0, 12)}');`,
+      "    throw Object.assign(new Error('no space'), { code: 'ENOSPC' });",
+      '  }',
+      '  return real(path, data, ...rest);',
+      '};',
+      'syncBuiltinESMExports();',
+      '',
+    ].join('\n')
+  );
+  const states = [
+    ['partial append', { envBefore: 'EARLY=1\n', extraEnv: { NODE_OPTIONS: `--import=${stub}` } }],
+    [
+      'partial append after a line without newline',
+      { envBefore: 'EARLY=1', extraEnv: { NODE_OPTIONS: `--import=${stub}` } },
+    ],
+    ['unset', { envUnset: true, envMissing: true }],
+  ];
+  for (const [name, state] of states) {
+    for (const code of [0, 5]) {
+      const label = `${name} ${code}`;
+      const result = pipeline('url=https://example.test/a?x=1\n', { code, ...state });
+      assert.equal(result.deployed.status, code, label);
+      if (state.envUnset) assert.equal(result.deployed.envBytes, undefined, label);
+      else assert.ok(result.deployed.envBytes.equals(Buffer.from(state.envBefore)), label);
+      assert.equal(result.deployed.handed, undefined, label);
+      assert.deepEqual(result.raw, [], label);
+      assert.deepEqual(result.left, [], label);
       assert.equal(result.value, '', label);
       assert.equal(result.deployed.stdout + result.deployed.stderr, '', label);
     }
