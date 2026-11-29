@@ -379,7 +379,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment:
       name: staging
-      url: ${{ steps.deploy.outputs.url }}
+      url: ${{ steps.deploy.outputs.environment-url }}
     permissions:
       contents: read
       id-token: write
@@ -413,7 +413,37 @@ jobs:
         name: Deploy to staging
         env:
           DEPLOY: ${{ inputs.deploy }}
-        run: bash -eo pipefail -c "$DEPLOY"
+        run: |
+          bash -eo pipefail -c "$DEPLOY"
+          node --input-type=module <<'EOF'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          const { GITHUB_OUTPUT } = process.env;
+          const lines = readFileSync(GITHUB_OUTPUT, 'utf8').split(/\r?\n/);
+          let raw = '';
+          for (let at = 0; at < lines.length; at += 1) {
+            const line = lines[at];
+            const equals = line.indexOf('=');
+            const heredoc = line.indexOf('<<');
+            if (equals >= 0 && (heredoc < 0 || equals < heredoc)) {
+              if (line.slice(0, equals) === 'url') raw = line.slice(equals + 1);
+            } else if (heredoc >= 0) {
+              const end = lines.indexOf(line.slice(heredoc + 2), at + 1);
+              if (end < 0) break;
+              if (line.slice(0, heredoc) === 'url') raw = lines.slice(at + 1, end).join('\n');
+              at = end;
+            }
+          }
+          const cleaned = (() => {
+            try {
+              const url = new URL(raw);
+              if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) return '';
+              return `${url.protocol}//${url.host}${url.pathname}`;
+            } catch {
+              return '';
+            }
+          })();
+          appendFileSync(GITHUB_OUTPUT, `environment-url=${cleaned}\n`);
+          EOF
 
   test:
     needs: [lint, deploy]
