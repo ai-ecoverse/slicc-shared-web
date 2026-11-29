@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,30 +82,52 @@ function step(script, env) {
   });
 }
 
-function runDeploy(written, { code = 0, before = '', windows = false, temp, command } = {}) {
+const variable = 'SLICC_PIPELINE_ENVIRONMENT_URL_FILE';
+
+function read(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function runDeploy(written, options = {}) {
   assert.ok(deploy, 'no deploy step');
+  const { code = 0, before = '', envBefore = '', windows = false, command } = options;
+  const temp = options.temp ?? scratch();
   const dir = scratch();
   const output = join(dir, 'output');
+  const envFile = join(dir, 'env');
   writeFileSync(output, before);
+  if (options.envDirectory) mkdirSync(envFile);
+  else writeFileSync(envFile, envBefore);
   const result = step(deploy.run, {
-    PATH: process.env.PATH,
+    PATH: options.path ?? process.env.PATH,
     GITHUB_OUTPUT: output,
+    GITHUB_ENV: envFile,
     RUNNER_TEMP: temp,
     RUNNER_OS: windows ? 'Windows' : 'Linux',
     WRITTEN: written,
     CODE: String(code),
     DEPLOY: command ?? 'printf %s "$WRITTEN" >> "$GITHUB_OUTPUT"; exit "$CODE"',
   });
-  return { ...result, file: readFileSync(output, 'utf8') };
+  const envText = read(envFile) ?? '';
+  const handed = outputs(envText, windows)[variable.toLowerCase()];
+  return { ...result, file: read(output), envText, handed, temp };
 }
 
-function runPublish(temp, path = process.env.PATH) {
+function runPublish(env = {}, extra = {}) {
   assert.ok(publish, 'no publish step');
   const dir = scratch();
   const output = join(dir, 'output');
   writeFileSync(output, '');
-  const result = step(publish.run, { PATH: path, GITHUB_OUTPUT: output, RUNNER_TEMP: temp });
-  return { ...result, file: readFileSync(output, 'utf8') };
+  const result = step(publish.run, {
+    PATH: process.env.PATH,
+    GITHUB_OUTPUT: extra.output ?? output,
+    ...env,
+  });
+  return { ...result, file: read(output) ?? '' };
 }
 
 function environmentBlock() {
@@ -118,27 +142,24 @@ function environmentUrl(publishOutputs) {
 }
 
 function pipeline(written, options = {}) {
-  const temp = options.temp ?? scratch();
-  const deployed = runDeploy(written, { ...options, temp });
+  const deployed = runDeploy(written, options);
   if (options.code !== undefined && options.command === undefined)
     assert.equal(deployed.status, options.code, deployed.stderr);
-  const raw = readdirSync(temp).filter((name) => pattern.test(name));
-  const rawText =
-    raw.length === 1 && statSync(join(temp, raw[0])).isFile()
-      ? readFileSync(join(temp, raw[0]), 'utf8')
-      : undefined;
-  const published = options.skipPublish ? { file: '', status: null } : runPublish(temp);
+  const raw = readdirSync(deployed.temp).filter((name) => pattern.test(name));
+  const rawText = deployed.handed === undefined ? undefined : read(deployed.handed);
+  const handoff = deployed.handed === undefined ? {} : { [variable]: deployed.handed };
+  const published = options.skipPublish ? { file: '', status: null } : runPublish(handoff);
   const publishOutputs = outputs(published.file);
   return {
     value: environmentUrl(publishOutputs),
     deployed,
     published,
     publishOutputs,
-    deployOutputs: outputs(deployed.file, options.windows),
+    deployOutputs: outputs(deployed.file ?? '', options.windows),
     raw,
     rawText,
-    temp,
-    left: readdirSync(temp),
+    temp: deployed.temp,
+    left: readdirSync(deployed.temp),
   };
 }
 
@@ -179,18 +200,21 @@ test('the environment url comes from the publish step only', () => {
   assert.equal(outputsBlock, '      url: ${{ steps.deploy.outputs.url }}\n');
 });
 
-test('the publish step runs always, right after deploy, and reads nothing from expressions', () => {
+test('the publish step runs always, right after deploy, never fails, and reads nothing from expressions', () => {
   assert.ok(publish, 'no publish step');
   assert.equal(all.indexOf(publish), all.indexOf(deploy) + 1);
   assert.equal(publish.if, 'always()');
+  assert.equal(publish.continueOnError, true);
   assert.deepEqual(publish.env, {});
+  assert.match(publish.run, /^set \+e\n/);
+  assert.match(publish.run, /\nexit 0$/);
   assert.doesNotMatch(publish.raw, /\$\{\{/);
-  assert.doesNotMatch(publish.run, /console\.|process\.std|echo |printf /);
+  assert.doesNotMatch(publish.run, /console\.|process\.std|echo |printf |readdir|RUNNER_TEMP/);
 });
 
 test('the deploy step writes no output of its own and nothing named environment-url', () => {
   assert.doesNotMatch(job('deploy'), /environment-url=|outputs\.environment-url/);
-  assert.doesNotMatch(deploy.run, /appendFileSync|>>\s*"?\$GITHUB_OUTPUT/);
+  assert.doesNotMatch(deploy.run, /FileSync\(GITHUB_OUTPUT,|>>\s*"?\$GITHUB_OUTPUT/);
   const written = 'url=https://example.test/a?x=1\nname=value';
   const result = pipeline(written, { code: 0, before: 'early=1\n' });
   assert.equal(result.deployed.file, `early=1\n${written}`);
@@ -199,16 +223,13 @@ test('the deploy step writes no output of its own and nothing named environment-
 
 test('the deploy job writes only step outputs', () => {
   const body = job('deploy');
-  assert.doesNotMatch(
-    body,
-    /GITHUB_STEP_SUMMARY|GITHUB_ENV.*environment|console\.log|echo |upload-artifact/
-  );
+  assert.doesNotMatch(body, /GITHUB_STEP_SUMMARY|console\.log|echo |upload-artifact/);
   for (const each of all)
     for (const env of Object.values(each.env))
       assert.doesNotMatch(env, /steps\.deploy\.outputs/, each.id ?? each.name);
 });
 
-test('the raw file is private to the runner temp, made after the command, and removed by publish', () => {
+test('the raw file is made after the command, private, handed over by path, and removed by publish', () => {
   const temp = scratch();
   const seen = join(scratch(), 'seen');
   const command = [
@@ -216,19 +237,32 @@ test('the raw file is private to the runner temp, made after the command, and re
     `env | grep -v '^STEP_SCRIPT=' | grep -E '^[A-Za-z_]+=' >> '${seen}' || true`,
     'printf "url=https://example.test/a?x=1\\n" >> "$GITHUB_OUTPUT"',
   ].join('; ');
-  const deployed = runDeploy('', { temp, command });
+  const deployed = runDeploy('', { temp, command, envBefore: 'EARLY=1\n' });
   assert.equal(deployed.status, 0, deployed.stderr);
-  assert.doesNotMatch(readFileSync(seen, 'utf8'), /environment-url\.[A-Za-z0-9]{10}|URL_FILE/);
+  assert.doesNotMatch(readFileSync(seen, 'utf8'), /environment-url\.|URL_FILE|SLICC_PIPELINE/);
   const raw = readdirSync(temp).filter((name) => pattern.test(name));
   assert.equal(raw.length, 1);
-  assert.equal(statSync(join(temp, raw[0])).mode & 0o777, 0o600);
-  assert.equal(readFileSync(join(temp, raw[0]), 'utf8'), 'https://example.test/a?x=1');
+  const file = join(temp, raw[0]);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(readFileSync(file, 'utf8'), 'https://example.test/a?x=1');
+  assert.equal(deployed.envText, `EARLY=1\n${variable}=${file}\n`);
   assert.equal(deployed.stdout + deployed.stderr, '');
-  const published = runPublish(temp);
+  const published = runPublish({ [variable]: file });
   assert.equal(published.status, 0, published.stderr);
   assert.equal(published.stdout + published.stderr, '');
   assert.equal(published.file, 'url=https://example.test/a\n');
   assert.deepEqual(readdirSync(temp), []);
+});
+
+test('the handover line starts on its own line, and a broken env file hands nothing over', () => {
+  const joined = pipeline('url=https://example.test/a?x=1\n', { code: 0, envBefore: 'EARLY=1' });
+  assert.equal(outputs(joined.deployed.envText).early, '1');
+  assert.equal(joined.value, 'https://example.test/a');
+  for (const envBefore of ['junk\n', 'OTHER<<D\nvalue\n', '=x\n']) {
+    const broken = pipeline('url=https://example.test/a?x=1\n', { code: 0, envBefore });
+    assert.equal(broken.deployed.handed, undefined, envBefore);
+    assert.equal(broken.value, '', envBefore);
+  }
 });
 
 test('a scalar url at the end of the file without a newline', () => {
@@ -415,53 +449,124 @@ test('a malformed line ends the outputs, and an environment-url output before it
   assert.equal(kept.value, 'https://example.test/p');
 });
 
-test('a deploy killed mid-command leaves no link', () => {
+test('a deploy killed mid-command leaves no file, no handover and no link', () => {
   const command =
     'printf "url=https://example.test/p?x=1\\nenvironment-url=https://example.test/raw/?k=v\\n" >> "$GITHUB_OUTPUT"; kill -KILL "$STEP_PID"; exit 9';
   const result = pipeline('', { command });
   assert.equal(result.deployed.signal, 'SIGKILL');
   assert.deepEqual(result.raw, []);
+  assert.equal(result.deployed.handed, undefined);
   assert.equal(result.value, '');
 });
 
-test('a file the command plants under the raw file name is cleaned or ignored', () => {
-  const plant =
-    'printf "%s" "https://example.test/raw/?k=v" > "$RUNNER_TEMP/environment-url.AAAAAAAAAA"';
-  const both = pipeline('', {
-    command: `${plant}; printf "url=https://example.test/p?x=1\\n" >> "$GITHUB_OUTPUT"`,
-  });
-  assert.equal(both.raw.length, 2);
-  assert.equal(both.value, '');
-  assert.deepEqual(both.left, []);
-  const killed = pipeline('', { command: `${plant}; kill -KILL "$STEP_PID"; exit 9` });
-  assert.equal(killed.value, 'https://example.test/raw/');
-  assert.deepEqual(killed.left, []);
-  const folder = pipeline('', {
-    command: 'mkdir "$RUNNER_TEMP/environment-url.BBBBBBBBBB"; kill -KILL "$STEP_PID"; exit 9',
-  });
-  assert.equal(folder.value, '');
-  assert.deepEqual(folder.left, []);
-});
-
-test('a skipped publish step, or a missing raw file, leaves no link', () => {
+test('a skipped publish step, or a missing variable or file, leaves no link', () => {
   const skipped = pipeline('url=https://example.test/p?x=1\n', { code: 0, skipPublish: true });
   assert.equal(skipped.value, '');
   assert.equal(environmentUrl({}), '');
-  const temp = scratch();
-  const published = runPublish(temp);
-  assert.equal(published.status, 0, published.stderr);
-  assert.equal(published.file, 'url=\n');
-  assert.equal(runPublish(join(temp, 'missing')).file, 'url=\n');
+  const unset = runPublish();
+  assert.equal(unset.status, 0, unset.stderr);
+  assert.equal(unset.file, 'url=\n');
+  const missing = runPublish({ [variable]: join(scratch(), 'missing') });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.file, 'url=\n');
 });
 
-test('a failed publish step leaves no link', () => {
-  const temp = scratch();
-  const deployed = runDeploy('url=https://example.test/p?x=1\n', { temp });
+test('a variable pointing to a directory, a symlink or a file of another owner gives no link', () => {
+  const dir = scratch();
+  const target = join(dir, 'target');
+  writeFileSync(target, 'https://example.test/a?x=1');
+  const folder = join(dir, 'folder');
+  mkdirSync(folder);
+  const link = join(dir, 'link');
+  symlinkSync(target, link);
+  for (const path of [folder, link]) {
+    const result = runPublish({ [variable]: path });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.file, 'url=\n', path);
+  }
+  assert.ok(statSync(folder).isDirectory());
+  assert.ok(lstatSync(link).isSymbolicLink());
+  const stub = join(dir, 'other-owner.mjs');
+  writeFileSync(stub, 'const real = process.getuid();\nprocess.getuid = () => real + 1;\n');
+  const other = runPublish({ [variable]: target, NODE_OPTIONS: `--import=${stub}` });
+  assert.equal(other.status, 0, other.stderr);
+  assert.equal(other.file, 'url=\n');
+  assert.equal(readFileSync(target, 'utf8'), 'https://example.test/a?x=1');
+  const owned = runPublish({ [variable]: target });
+  assert.equal(owned.file, 'url=https://example.test/a\n');
+  assert.equal(read(target), undefined);
+});
+
+test('an internal publish failure does not fail the step and leaves no link', () => {
+  const deployed = runDeploy('url=https://example.test/p?x=1\n');
   assert.equal(deployed.status, 0, deployed.stderr);
-  const empty = scratch();
-  mkdirSync(join(empty, 'bin'));
-  const published = runPublish(temp, join(empty, 'bin'));
-  assert.notEqual(published.status, 0);
-  assert.equal(published.file, '');
-  assert.equal(environmentUrl(outputs(published.file)), '');
+  const handoff = { [variable]: deployed.handed };
+  const empty = join(scratch(), 'bin');
+  mkdirSync(empty);
+  const failures = [
+    runPublish({ ...handoff, PATH: empty }),
+    runPublish({ ...handoff, NODE_OPTIONS: `--import=${join(empty, 'missing.mjs')}` }),
+  ];
+  for (const failed of failures) {
+    assert.equal(failed.status, 0, failed.stderr);
+    assert.equal(failed.file, '');
+    assert.equal(environmentUrl(outputs(failed.file)), '');
+  }
+  const unwritable = runPublish(handoff, { output: empty });
+  assert.equal(unwritable.status, 0, unwritable.stderr);
+});
+
+test('housekeeping failures in the deploy step keep the command exit status', () => {
+  const fake = join(scratch(), 'bin');
+  mkdirSync(fake);
+  for (const name of ['chmod', 'mktemp', 'node']) {
+    writeFileSync(join(fake, name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  }
+  const only = (name) => {
+    const dir = join(scratch(), name);
+    mkdirSync(dir);
+    symlinkSync(join(fake, name), join(dir, name));
+    return `${dir}:${process.env.PATH}`;
+  };
+  for (const name of ['chmod', 'mktemp', 'node']) {
+    for (const code of [0, 6]) {
+      const result = runDeploy('url=https://example.test/p?x=1\n', { code, path: only(name) });
+      assert.equal(result.status, code, `${name} ${code} ${result.stderr}`);
+    }
+  }
+  for (const code of [0, 6]) {
+    const noTemp = runDeploy('url=https://example.test/p?x=1\n', {
+      code,
+      temp: join(fake, 'none'),
+    });
+    assert.equal(noTemp.status, code, noTemp.stderr);
+    const noEnv = runDeploy('url=https://example.test/p?x=1\n', { code, envDirectory: true });
+    assert.equal(noEnv.status, code, noEnv.stderr);
+  }
+});
+
+test('an output file with a UTF-16 or UTF-32 byte order mark gives no link', () => {
+  const dir = scratch();
+  const text = 'url=https://example.test/a?x=1\n';
+  const le16 = Buffer.from(text, 'utf16le');
+  const be16 = Buffer.from(le16).swap16();
+  const le32 = Buffer.alloc(text.length * 4);
+  for (let at = 0; at < text.length; at += 1) le32.writeUInt32LE(text.charCodeAt(at), at * 4);
+  const be32 = Buffer.from(le32).swap32();
+  const encoded = [
+    Buffer.concat([Buffer.from([0xff, 0xfe]), le16]),
+    Buffer.concat([Buffer.from([0xfe, 0xff]), be16]),
+    Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), le32]),
+    Buffer.concat([Buffer.from([0, 0, 0xfe, 0xff]), be32]),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`a=b\n${text}`)]),
+    Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(`a=b\n${text}`)]),
+  ];
+  for (const [at, bytes] of encoded.entries()) {
+    const file = join(dir, `written-${at}`);
+    writeFileSync(file, bytes);
+    const result = pipeline('', { command: `cat '${file}' >> "$GITHUB_OUTPUT"` });
+    assert.equal(result.deployed.status, 0, result.deployed.stderr);
+    assert.equal(result.rawText, '', String(at));
+    assert.equal(result.value, '', String(at));
+  }
 });
