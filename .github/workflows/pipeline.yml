@@ -640,17 +640,17 @@ jobs:
             done < <(node --input-type=module <<'EOF'
           const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
           const pattern = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
-          const reserved = /^(?:GITHUB_|RUNNER_|ACTIONS_|SLICC_|BASH|LD_|DYLD_)|^(?:PATH|HOME|SHELL|ENV|SHELLOPTS|IFS|PS4|CDPATH|TMPDIR|DISPLAY|NODE_OPTIONS|NODE_PATH|TEST|GLOB|FILES|SHARD|EXTRA_NODE_OPTIONS|STAGING_URL|FLAKY_RETRY|FLAKY|STRICT|SHA|TIMEOUT_MINUTES)$/;
+          const reserved = /^(?:GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|BASH|LD_|DYLD_)|^(?:SLICC_ARTIFACTS|SLICC_REVIEW_SIDE|SLICC_REVIEW_LINK|SLICC_REVIEW_CDP|PATH|HOME|SHELL|ENV|SHELLOPTS|IFS|PS4|CDPATH|TMPDIR|DISPLAY|NODE_OPTIONS|NODE_PATH|TEST|GLOB|FILES|SHARD|EXTRA_NODE_OPTIONS|STAGING_URL|FLAKY_RETRY|FLAKY|STRICT|SHA|TIMEOUT_MINUTES)$/;
           const mine = new Set([...own].map((key) => key.toUpperCase()));
           const tokens = (process.env.SLICC_TEST_SECRETS ?? '').split(/\s+/).filter(Boolean);
           const errors = tokens.length ? [] : ['test-secrets is set but names no secret'];
-          const names = new Set();
+          const names = new Map();
           for (const [at, token] of tokens.entries()) {
             const name = token.toUpperCase();
             if (!pattern.test(token)) errors.push(`name ${at + 1} of test-secrets is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters`);
             else if (mine.has(name)) errors.push(`${name} is one of the pipeline's own secrets, which never reach the tests`);
             else if (reserved.test(name)) errors.push(`${name} is a name the step or the runner uses, so it can't be a test secret`);
-            else names.add(name);
+            else if (!names.has(name)) names.set(name, at + 1);
           }
           let secrets = {};
           try {
@@ -668,6 +668,9 @@ jobs:
             for (const error of errors) console.error(`::error title=Test secrets::${error}`);
             process.exitCode = 1;
           } else {
+            for (const [name, at] of names) {
+              if (!Object.hasOwn(secrets ?? {}, name)) console.error(`::warning title=Test secrets::entry ${at} of test-secrets has no secret, so the tests run without it`);
+            }
             process.stdout.write(`${records.join('')}ok\0`);
           }
           EOF
@@ -679,7 +682,7 @@ jobs:
               exit 1
             fi
             for pair in "${pairs[@]}"; do export "${pair?}"; done
-            exec "$BASH" --noprofile --norc -eo pipefail "$0"
+            exec "$BASH" -e "$0"
           fi
           shard=node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs
           [ -f "$shard" ] || shard=harness/shard.cjs

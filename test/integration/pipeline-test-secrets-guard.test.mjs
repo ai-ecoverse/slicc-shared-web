@@ -225,9 +225,7 @@ function run(options = {}) {
     env[carrier] = options.carrier ?? JSON.stringify(options.secrets ?? secrets);
   }
   Object.assign(env, options.env);
-  const args = options.inline
-    ? ['-e', '-o', 'pipefail', '-c', step.run]
-    : ['--noprofile', '--norc', '-e', '-o', 'pipefail', script];
+  const args = options.inline ? ['-e', '-o', 'pipefail', '-c', step.run] : ['-e', script];
   const result = spawnSync('bash', args, { cwd: work, env, encoding: 'utf8' });
   const after = Object.fromEntries(runnerFiles.map((name) => [name, snapshot(paths[name])]));
   const seen = existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : undefined;
@@ -684,6 +682,91 @@ test('a name with no secret behind it is left unset and an empty secret is set e
   delivered(only, {});
 });
 
+test('a name with no secret behind it gets one warning naming its position, never the name', () => {
+  const looksLikeValue = 'leaked_looking_value_0123456789';
+  const rows = [
+    ['DECLARED MISSING EMPTY', ['entry 2']],
+    ['MISSING missing DECLARED', ['entry 1']],
+    [`DECLARED ${looksLikeValue} MISSING`, ['entry 2', 'entry 3']],
+    ['DECLARED EMPTY', []],
+  ];
+  for (const [names, entries] of rows) {
+    const result = run({ names });
+    assert.equal(result.status, 0, `${names} ${result.stderr}`);
+    const warnings = result.stderr.split('\n').filter((line) => line.startsWith('::warning'));
+    assert.deepEqual(
+      warnings,
+      entries.map(
+        (entry) =>
+          `::warning title=Test secrets::${entry} of test-secrets has no secret, so the tests run without it`
+      ),
+      names
+    );
+    for (const name of ['MISSING', 'missing', looksLikeValue])
+      assert.ok(!result.stdout.includes(name) && !result.stderr.includes(name), `${names} ${name}`);
+    assert.ok(result.dump, names);
+    noLeak(result, ['DECLARED', 'EMPTY']);
+  }
+});
+
+test('a caller secret whose name starts with SLICC_ but that the pipeline does not use is accepted and delivered', () => {
+  const name = 'SLICC_KERNEL_STAGING_KEY_SECRET';
+  const value = mark('caller');
+  const result = run({ names: `DECLARED ${name}`, secrets: { ...secrets, [name]: value } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.dump.env[name], value);
+  assert.equal(result.dump.env.DECLARED, secrets.DECLARED);
+  assert.doesNotMatch(result.stderr, /::(error|warning)/);
+  noLeak(result, ['DECLARED']);
+});
+
+test('every SLICC_ name the pipeline sets or exports is refused as a test secret', () => {
+  const used = [...new Set(workflow.match(/SLICC_[A-Z_]+/g))].filter(
+    (name) => name !== 'SLICC_EOF'
+  );
+  for (const extra of ['SLICC_TEST_RETRY', 'SLICC_TEST_TIMES', 'SLICC_PIPELINE_X'])
+    used.push(extra);
+  assert.ok(used.includes('SLICC_REVIEW_CDP') && used.includes('SLICC_ARTIFACTS'));
+  for (const name of used) {
+    const result = run({ names: name, secrets: { ...secrets, [name]: mark('used') } });
+    refused(result);
+    assert.match(
+      result.stderr,
+      /is (a name the step or the runner uses|one of the pipeline's own secrets)/,
+      name
+    );
+  }
+});
+
+test('both Integration tests paths run the step script under the same shell options as the runner default, bash -e', () => {
+  assert.match(secret.run, /\n {2}exec "\$BASH" -e "\$0"\n/);
+  assert.doesNotMatch(secret.run, /exec "\$BASH" [^\n]*(pipefail|--norc|--noprofile)/);
+  assert.ok(!secret.lines.some((line) => /^ {8}shell:/.test(line)));
+  assert.ok(!plain.lines.some((line) => /^ {8}shell:/.test(line)));
+  assert.doesNotMatch(job('test'), /\n {4}defaults:/);
+  const seen = (step) => {
+    const dir = scratch();
+    const log = join(dir, 'options');
+    const hook = join(dir, 'hook.sh');
+    writeFileSync(
+      hook,
+      `trap 'printf "%s|%s|%s\\n" "$0" "$-" "$(set -o | tr -s " \\t" " " | tr "\\n" ",")" >> ${quote(log)}' EXIT\n`
+    );
+    const result = run({ step, env: { BASH_ENV: hook } });
+    assert.equal(result.status, 0, result.stderr);
+    const lines = readFileSync(log, 'utf8')
+      .split('\n')
+      .filter((line) => line.startsWith(`${result.script}|`));
+    assert.equal(lines.length, 1, lines.join('\n'));
+    return lines[0].slice(result.script.length + 1);
+  };
+  const plainOptions = seen(plain);
+  const secretOptions = seen(secret);
+  assert.equal(secretOptions, plainOptions);
+  assert.match(plainOptions.split('|')[0], /e/);
+  assert.match(plainOptions, /pipefail off/);
+});
+
 test('the excluded names are those of deploy-secrets, and test-secrets refuses each, in any case, with a failing step', () => {
   const line = (text) => /const own = new Set\(\[[^\]]*\]\);/.exec(text)[0];
   const shared = line(secret.run);
@@ -752,7 +835,10 @@ test('names the step, the shell or the runner use are refused with a failing ste
     'GITHUB_X',
     'RUNNER_TEMP',
     'ACTIONS_X',
-    'SLICC_X',
+    'SLICC_TEST_X',
+    'SLICC_PIPELINE_X',
+    'SLICC_ARTIFACTS',
+    'SLICC_REVIEW_SIDE',
     'DISPLAY',
   ];
   for (const name of rows) {
