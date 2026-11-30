@@ -124,7 +124,7 @@
       "allowedVersions": "!/^2\\.6\\.[01]$/"
     },
     {
-      "description": "A semantic-release major, of semantic-release itself or of an @semantic-release plugin, moves by hand in each repo: the caller passes a node-version that guarantees Node 26.13 or newer, the repo regenerates the lockfile, which Renovate cannot write, and checks its first release after merging. This is not a hold: Renovate offers these PRs, they just do not automerge. Minors and patches still automerge.",
+      "description": "A semantic-release major, of semantic-release itself or of an @semantic-release plugin, moves by hand in each repo: the release job runs on the pipeline's release-node-version, which defaults to Node 26.13 or newer, the repo regenerates the lockfile, which Renovate cannot write, and checks its first release after merging. This is not a hold: Renovate offers these PRs, they just do not automerge. Minors and patches still automerge.",
       "matchPackageNames": ["semantic-release", "@semantic-release/**"],
       "matchUpdateTypes": ["major"],
       "automerge": false,
