@@ -47,9 +47,9 @@ async function branched(depConfig, updates, newVersion) {
       mergeChildConfig(sourced, sourced[sourced.updateType]),
       'update-type-merge'
     );
-    if (typed.enabled !== false) return true;
+    if (typed.enabled !== false) return typed;
   }
-  return false;
+  return null;
 }
 
 const result = [];
@@ -70,10 +70,13 @@ for (const [currentValue, newVersion] of cases.map((c) => c.split(':'))) {
   );
   const { val, err } = (await lookupUpdates(depConfig)).unwrap();
   if (err) throw err;
+  const upgrade = await branched(depConfig, val.updates, newVersion);
   result.push({
     currentValue,
     newVersion,
-    offered: await branched(depConfig, val.updates, newVersion),
+    offered: upgrade !== null,
+    automerge: upgrade?.automerge,
+    platformAutomerge: upgrade?.platformAutomerge,
   });
 }
 process.stdout.write(`${JSON.stringify(result)}\n`);
