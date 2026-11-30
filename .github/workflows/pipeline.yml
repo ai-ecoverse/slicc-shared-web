@@ -705,7 +705,7 @@ jobs:
           slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
           slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
           slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
-          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES "
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES "
           slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_TEST_SECRET_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_)"
           slicc_slots=8
           IFS=$' \t\n'
@@ -722,8 +722,17 @@ jobs:
           else
             for slicc_at in "${!slicc_tokens[@]}"; do
               slicc_entry="entry $((slicc_at + 1)) of test-secrets"
-              slicc_name=${slicc_tokens[slicc_at]^^}
-              if ! [[ ${slicc_tokens[slicc_at]} =~ $slicc_name_pattern && $slicc_name =~ $slicc_upper_pattern ]]; then
+              slicc_token=${slicc_tokens[slicc_at]}
+              slicc_name=
+              if [[ $slicc_token =~ $slicc_name_pattern ]]; then
+                for ((slicc_char_at = 0; slicc_char_at < ${#slicc_token}; slicc_char_at++)); do
+                  slicc_char=${slicc_token:slicc_char_at:1}
+                  slicc_before=${slicc_lower%%"$slicc_char"*}
+                  if [ "${#slicc_before}" -lt "${#slicc_lower}" ]; then slicc_char=${slicc_upper:${#slicc_before}:1}; fi
+                  slicc_name+=$slicc_char
+                done
+              fi
+              if ! [[ -n $slicc_name && $slicc_name =~ $slicc_upper_pattern ]]; then
                 slicc_errors+=("$slicc_entry is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters")
               elif [[ $slicc_own == *" $slicc_name "* ]]; then
                 slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which never reach the tests")
@@ -761,7 +770,7 @@ jobs:
             fi
           done
           unset -v SLICC_TEST_SECRETS PIPELINE_TEST_SECRET_1 PIPELINE_TEST_SECRET_2 PIPELINE_TEST_SECRET_3 PIPELINE_TEST_SECRET_4 PIPELINE_TEST_SECRET_5 PIPELINE_TEST_SECRET_6 PIPELINE_TEST_SECRET_7 PIPELINE_TEST_SECRET_8 "${slicc_names[@]}"
-          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_name slicc_seen slicc_slot slicc_var
+          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var
           shard=node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs
           [ -f "$shard" ] || shard=harness/shard.cjs
           if [ ! -f "$shard" ]; then

@@ -30,9 +30,9 @@ const dirs = [];
 const xvfbs = new Map();
 const commandLine = (pid) => {
   try {
-    if (linux) return readFileSync(`/proc/${pid}/cmdline`, 'latin1').split('\0');
+    if (linux) return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
     return execFileSync('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
-      encoding: 'latin1',
+      encoding: 'utf8',
     })
       .trim()
       .split(' ');
@@ -62,8 +62,8 @@ after(() => {
   }
 });
 
-function scratch() {
-  const dir = mkdtempSync(join(tmpdir(), 'pipeline-test-secrets-'));
+function scratch(prefix = 'pipeline-test-secrets-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
 }
@@ -306,7 +306,7 @@ function settle(path) {
 
 function run(options = {}) {
   const step = options.step ?? secret;
-  const dir = scratch();
+  const dir = scratch(options.scratch);
   const work = join(dir, 'work');
   mkdirSync(join(work, 'harness'), { recursive: true });
   if (!options.noShard) writeFileSync(join(work, 'harness', 'shard.cjs'), '');
@@ -759,7 +759,7 @@ function canaries(dir, declared) {
     count: seen.size,
     env: { BASH_ENV: bashEnv, ENV: bashEnv, NODE_PATH: modules, ...functions },
     records: () => {
-      const fields = readFileSync(log, 'latin1').split('\0');
+      const fields = readFileSync(log, 'utf8').split('\0');
       const found = [];
       for (let at = 0; at + 5 <= fields.length; ) {
         const [label, slot, declaredHere, isCommand, count] = fields.slice(at, at + 5);
@@ -803,7 +803,7 @@ function violations(records, accepted) {
 test('canaries: BASH_ENV, exported functions named like the prelude builtins, a canary for every command name on PATH and NODE_PATH never run with a slot in the environment, and only the launchers bash -eo pipefail -c "$TEST" and node "$RUNNER_TEMP/slicc-flaky.mjs" retry hold a declared value', () => {
   const declared = ['DECLARED', 'HEREDOC'];
   const canaryRun = (options = {}) => {
-    const fixture = canaries(scratch(), declared);
+    const fixture = canaries(scratch(options.scratch), declared);
     const result = run({
       names: 'DECLARED HEREDOC',
       slots: [values.DECLARED, values.HEREDOC],
@@ -849,6 +849,18 @@ test('canaries: BASH_ENV, exported functions named like the prelude builtins, a 
     'the flaky rerun ran node "$RUNNER_TEMP/slicc-flaky.mjs" retry, then the command and its retry through bash'
   );
   assert.deepEqual(violations(flaky.records, flaky.accepted), []);
+  for (const extra of [{}, { flaky: true, flip: 'known' }]) {
+    const unicode = canaryRun({ ...extra, scratch: 'pipeline-test-secrets-ğüşé-秘密-' });
+    assert.match(unicode.accepted[1][1], /ğüşé-秘密-/);
+    assert.deepEqual(
+      unicode.records
+        .filter((entry) => launches(entry, unicode.accepted))
+        .map((entry) => entry.label),
+      extra.flaky ? ['exe:node', 'exe:bash', 'exe:bash'] : ['exe:bash'],
+      'a non-ASCII temp directory keeps the exact launcher argument vectors'
+    );
+    assert.deepEqual(violations(unicode.records, unicode.accepted), []);
+  }
   const line = 'bash -eo pipefail -c "$TEST"';
   for (const [label, other, culprit] of [
     ['a different shim', `env ${line}`, 'exe:env'],
@@ -976,6 +988,45 @@ test('the excluded names are those of deploy-secrets, and each is refused, in an
   }
 });
 
+const nodeNames = [
+  'NODE_DEBUG',
+  'NODE_DEBUG_NATIVE',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_PENDING_DEPRECATION',
+  'NODE_PENDING_PIPE_INSTANCES',
+  'NODE_PRESERVE_SYMLINKS',
+  'NODE_REDIRECT_WARNINGS',
+  'NODE_REPL_EXTERNAL_MODULE',
+  'NODE_REPL_HISTORY',
+  'NODE_REPL_MODE',
+  'NODE_SKIP_PLATFORM_CHECK',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_V8_COVERAGE',
+  'NODE_NO_WARNINGS',
+  'NODE_COMPILE_CACHE',
+  'NODE_COMPILE_CACHE_PORTABLE',
+  'NODE_COMPILE_CACHE_READONLY',
+  'NODE_DISABLE_COMPILE_CACHE',
+  'NODE_UNIQUE_ID',
+  'NODE_TEST_CONTEXT',
+  'NODE_NO_READLINE',
+  'NODE_DISABLE_COLORS',
+  'NODE_ICU_DATA',
+  'NODE_USE_ENV_PROXY',
+  'NODE_USE_SYSTEM_CA',
+  'UV_THREADPOOL_SIZE',
+  'FORCE_COLOR',
+  'NO_COLOR',
+  'OPENSSL_CONF',
+  'SSL_CERT_DIR',
+  'SSL_CERT_FILE',
+  'TZ',
+];
+
 test('names the step, the shell or the runner use are refused, printed only when they are an exact member of the fixed list', () => {
   const reserved = /slicc_reserved=" ([^"]*) "/.exec(secret.run)[1].split(' ');
   for (const name of [
@@ -1040,6 +1091,12 @@ test('names the step, the shell or the runner use are refused, printed only when
     'PAGER',
     'HISTCMD',
     'POSIXLY_CORRECT',
+    'POSIX_PEDANTIC',
+    'TEXTDOMAIN',
+    'TEXTDOMAINDIR',
+    'INPUTRC',
+    'TIMEFORMAT',
+    ...nodeNames,
     'TMOUT',
     'GETCONF_DIR',
     'LOCALDOMAIN',
@@ -1066,6 +1123,9 @@ test('names the step, the shell or the runner use are refused, printed only when
     'SLICC_PIPELINE_X_KEY',
     'PIPELINE_TEST_SECRET_1',
     'BASH_FUNC_X',
+    'BASH_COMPAT',
+    'BASH_XTRACEFD',
+    'BASH_LOADABLES_PATH',
     'BASHX_KEY',
     'LD_PRELOAD',
     'LD_LIBRARY_PATH',
@@ -1086,7 +1146,15 @@ test('names the step, the shell or the runner use are refused, printed only when
     'MEMUSAGE_OUTPUT',
   ];
   for (const name of prefixed) assert.ok(!reserved.includes(name), name);
-  const ordinary = ['PSQL_PASSWORD', 'MAILGUN_KEY', 'HISTORY_API_KEY'];
+  const ordinary = [
+    'PSQL_PASSWORD',
+    'MAILGUN_KEY',
+    'HISTORY_API_KEY',
+    'NODE_AUTH_TOKEN',
+    'NODE_ENV',
+    'TEXTDOMAIN_KEY',
+  ];
+  for (const name of ordinary) assert.ok(!reserved.includes(name), name);
   const given = ordinary.map((name) => mark(name));
   const accepted = run({ names: ordinary.join(' '), slots: given });
   assert.equal(accepted.status, 0, accepted.stderr);
@@ -1105,6 +1173,68 @@ test('names the step, the shell or the runner use are refused, printed only when
     );
     assert.ok(!(result.stderr + result.stdout).includes(name), name);
   }
+});
+
+test('the name check and the fold to upper case do not depend on the locale: under a Turkish locale api_token is API_TOKEN, and a fold that followed the locale would refuse it', (t) => {
+  const prelude = preludeOf(secret.run);
+  const checks = prelude.slice(0, prelude.indexOf('slicc_values=()'));
+  assert.match(
+    checks,
+    /^slicc_upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ\nslicc_lower=abcdefghijklmnopqrstuvwxyz\n/
+  );
+  assert.doesNotMatch(
+    checks,
+    /\^\^|,,|~~|\[:|A-Z|a-z|0-9|nocase|shopt|declare|typeset|LC_ALL=|LANG=/
+  );
+  const ascii = (env) => Object.keys(env).every((key) => /^[\x21-\x7e]+$/.test(key));
+  for (const locale of ['tr_TR.UTF-8', 'tr_TR', 'tr_TR.ISO8859-9', 'az_AZ.UTF-8']) {
+    const folded = spawnSync(stepBash, ['-p', '-c', 'x=i; printf %s "${x^^}"'], {
+      env: { LC_ALL: locale, PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+    }).stdout;
+    t.diagnostic(`${locale}: this bash's own fold turns i into ${JSON.stringify(folded)}`);
+    const env = { LC_ALL: locale, LANG: locale, LC_CTYPE: locale };
+    const value = mark('api');
+    const result = run({ names: 'api_token Declared', slots: [value, values.DECLARED], env });
+    assert.equal(result.status, 0, `${locale} ${result.stderr}`);
+    assert.ok(result.dump, `${locale}: the test command ran`);
+    assert.equal(result.dump.env.API_TOKEN, value, locale);
+    assert.equal(result.dump.env.DECLARED, values.DECLARED, locale);
+    assert.ok(ascii(result.dump.env), locale);
+    assert.doesNotMatch(result.stderr, /::(error|warning)/);
+    noLeak(result, result.given);
+    for (const [names, line] of [
+      ['inputrc', 'INPUTRC is a name the step, the shell or the runner uses'],
+      ['github_token', "GITHUB_TOKEN is one of the pipeline's own secrets"],
+      ['node_options', 'NODE_OPTIONS is a name the step, the shell or the runner uses'],
+      ['api_token API_TOKEN', 'entry 2 of test-secrets repeats entry 1'],
+      ['DECLARED \u0130nputrc', 'entry 2 of test-secrets is not a secret name'],
+      ['DECLARED \u0131nputrc', 'entry 2 of test-secrets is not a secret name'],
+    ]) {
+      const refusal = run({ names, slots: [values.DECLARED, values.SECOND], env });
+      refused(refusal);
+      assert.ok(
+        refusal.stderr.includes(`::error title=Test secrets::${line}`),
+        `${locale} ${names}`
+      );
+    }
+  }
+  const start = secret.run.indexOf('slicc_name=\n');
+  const end = secret.run.indexOf('if ! [[ -n $slicc_name');
+  assert.ok(start > 0 && end > start);
+  const stub = `${secret.run.slice(0, start)}slicc_name=\${slicc_token//i/\u0130}\nslicc_name=\${slicc_name^^}\n${secret.run.slice(end)}`;
+  const turkish = run({
+    run: stub,
+    names: 'DECLARED api_token',
+    slots: [values.DECLARED, values.SECOND],
+  });
+  refused(turkish);
+  assert.match(
+    turkish.stderr,
+    /::error title=Test secrets::entry 2 of test-secrets is not a secret name/
+  );
+  const plainFold = run({ run: stub, names: 'DECLARED', slots: [values.DECLARED] });
+  assert.equal(plainFold.status, 0, plainFold.stderr);
 });
 
 test('every SLICC_ name the pipeline sets or exports is refused, and one it does not use is delivered', () => {
