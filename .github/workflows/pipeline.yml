@@ -118,6 +118,38 @@ on:
         required: false
       PIPELINE_TEST_SECRET_8:
         required: false
+      PIPELINE_DEPLOY_SECRET_1:
+        required: false
+      PIPELINE_DEPLOY_SECRET_2:
+        required: false
+      PIPELINE_DEPLOY_SECRET_3:
+        required: false
+      PIPELINE_DEPLOY_SECRET_4:
+        required: false
+      PIPELINE_DEPLOY_SECRET_5:
+        required: false
+      PIPELINE_DEPLOY_SECRET_6:
+        required: false
+      PIPELINE_DEPLOY_SECRET_7:
+        required: false
+      PIPELINE_DEPLOY_SECRET_8:
+        required: false
+      PIPELINE_RELEASE_SECRET_1:
+        required: false
+      PIPELINE_RELEASE_SECRET_2:
+        required: false
+      PIPELINE_RELEASE_SECRET_3:
+        required: false
+      PIPELINE_RELEASE_SECRET_4:
+        required: false
+      PIPELINE_RELEASE_SECRET_5:
+        required: false
+      PIPELINE_RELEASE_SECRET_6:
+        required: false
+      PIPELINE_RELEASE_SECRET_7:
+        required: false
+      PIPELINE_RELEASE_SECRET_8:
+        required: false
 
 permissions:
   contents: read
@@ -148,6 +180,11 @@ jobs:
       issues: read
       pull-requests: read
     steps:
+      - id: bedrock
+        env:
+          BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK != '' }}
+        run: echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -343,11 +380,6 @@ jobs:
           console.log(hidden ? 'bot review skipped: private-fix' : lines.join('\n'));
           EOF
 
-      - id: bedrock
-        env:
-          BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK != '' }}
-        run: echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"
-
       - id: flaky
         if: inputs.flaky-retry > 0 && github.event_name != 'push'
         env:
@@ -414,145 +446,121 @@ jobs:
 
       - run: npm ci
 
-      - name: Secrets as environment variables
-        if: inputs.deploy-secrets != ''
-        env:
-          SECRETS: ${{ toJSON(secrets) }}
-          DEPLOY_SECRETS: ${{ inputs.deploy-secrets }}
-        run: |
-          node --input-type=module >> "$GITHUB_ENV" <<'EOF'
-          const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
-          const names = (process.env.DEPLOY_SECRETS ?? '').toUpperCase().split(/\s+/).filter(Boolean);
-          const slots = names.flatMap((name, at) => (name.startsWith('PIPELINE_') ? [at + 1] : []));
-          for (const at of slots) console.error(`::error title=Deploy secrets::entry ${at} of deploy-secrets starts with a prefix the pipeline keeps for its own secrets, so the step exports nothing`);
-          if (slots.length > 0) process.exit(1);
-          const only = new Set(names);
-          for (const [key, value] of Object.entries(JSON.parse(process.env.SECRETS))) {
-            if (!own.has(key) && only.has(key)) process.stdout.write(`${key}<<SLICC_EOF\n${value}\nSLICC_EOF\n`);
-          }
-          EOF
-
       - id: deploy
         name: Deploy to staging
+        shell: /bin/bash -p -e {0}
         env:
           DEPLOY: ${{ inputs.deploy }}
+          SLICC_PIPELINE_SECRETS: ${{ inputs.deploy-secrets }}
+          PIPELINE_DEPLOY_SECRET_1: ${{ secrets.PIPELINE_DEPLOY_SECRET_1 }}
+          PIPELINE_DEPLOY_SECRET_2: ${{ secrets.PIPELINE_DEPLOY_SECRET_2 }}
+          PIPELINE_DEPLOY_SECRET_3: ${{ secrets.PIPELINE_DEPLOY_SECRET_3 }}
+          PIPELINE_DEPLOY_SECRET_4: ${{ secrets.PIPELINE_DEPLOY_SECRET_4 }}
+          PIPELINE_DEPLOY_SECRET_5: ${{ secrets.PIPELINE_DEPLOY_SECRET_5 }}
+          PIPELINE_DEPLOY_SECRET_6: ${{ secrets.PIPELINE_DEPLOY_SECRET_6 }}
+          PIPELINE_DEPLOY_SECRET_7: ${{ secrets.PIPELINE_DEPLOY_SECRET_7 }}
+          PIPELINE_DEPLOY_SECRET_8: ${{ secrets.PIPELINE_DEPLOY_SECRET_8 }}
         run: |
-          status=0
-          bash -eo pipefail -c "$DEPLOY" || status=$?
-          if [ "$status" = 0 ]; then
-            file=$(mktemp "$RUNNER_TEMP/environment-url.XXXXXXXXXX" 2> /dev/null) || file=''
-            if [ -n "$file" ]; then
-              chmod 600 "$file" || true
-              URL_FILE="$file" node --input-type=module <<'EOF' || true
-          import { appendFileSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
-          const { GITHUB_ENV, GITHUB_OUTPUT, RUNNER_OS, URL_FILE } = process.env;
-          const bytesOf = (path) => {
-            try {
-              return readFileSync(path);
-            } catch {
-              return Buffer.alloc(0);
-            }
-          };
-          const wide = (bytes) =>
-            (bytes[0] === 0xff && bytes[1] === 0xfe) ||
-            (bytes[0] === 0xfe && bytes[1] === 0xff) ||
-            (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff);
-          const parse = () => {
-            const bytes = bytesOf(GITHUB_OUTPUT);
-            if (wide(bytes)) return '';
-            let text = bytes.toString('utf8');
-            if (text.startsWith('\uFEFF')) text = text.slice(1);
-            const lines = text
-              .split('\n')
-              .map((line, at, all) => (RUNNER_OS === 'Windows' && at < all.length - 1 && line.endsWith('\r') ? line.slice(0, -1) : line));
-            let raw = '';
-            for (let at = 0; at < lines.length; at += 1) {
-              const line = lines[at];
-              if (!line) continue;
-              const equals = line.indexOf('=');
-              const heredoc = line.indexOf('<<');
-              if (equals >= 0 && (heredoc < 0 || equals < heredoc)) {
-                if (equals === 0) break;
-                if (line.slice(0, equals).toLowerCase() === 'url') raw = line.slice(equals + 1);
-                continue;
-              }
-              if (heredoc <= 0 || heredoc + 2 === line.length) break;
-              const end = lines.indexOf(line.slice(heredoc + 2), at + 1);
-              if (end < 0) break;
-              if (line.slice(0, heredoc).toLowerCase() === 'url') raw = lines.slice(at + 1, end).join('\n');
-              at = end;
-            }
-            return raw;
-          };
-          const envBytes = () => {
-            try {
-              return readFileSync(GITHUB_ENV);
-            } catch (error) {
-              return error?.code === 'ENOENT' ? Buffer.alloc(0) : null;
-            }
-          };
-          const discard = () => {
-            try {
-              rmSync(URL_FILE, { force: true });
-              return;
-            } catch {}
-            try {
-              truncateSync(URL_FILE, 0);
-            } catch {}
-          };
-          try {
-            const env = envBytes();
-            if (!env || wide(env)) {
-              discard();
-            } else {
-              writeFileSync(URL_FILE, parse(), { mode: 0o600 });
-              const separator = env.length && env[env.length - 1] !== 0x0a ? '\n' : '';
-              try {
-                appendFileSync(GITHUB_ENV, `${separator}SLICC_PIPELINE_ENVIRONMENT_URL_FILE=${URL_FILE}\n`);
-              } catch (error) {
-                try {
-                  truncateSync(GITHUB_ENV, env.length);
-                } catch {}
-                throw error;
-              }
-            }
-          } catch {
-            discard();
-          }
-          EOF
-            fi
+          slicc_input=deploy-secrets
+          slicc_title='Deploy secrets'
+          slicc_family=PIPELINE_DEPLOY_SECRET_
+          slicc_level=warning
+          slicc_without='so the deploy runs without it'
+          slicc_upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+          slicc_lower=abcdefghijklmnopqrstuvwxyz
+          slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
+          slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
+          slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP CI SLICC_HEADLESS SLICC_NICE SLICC_PROFILE PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES DEPLOY AFTER_RELEASE RELEASE_VERSION REAL_GIT REAL_NPM GIT_RETRY_DELAY_MS NPM_RETRY_DELAY_MS "
+          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_|NPM_CONFIG_)"
+          slicc_slots=8
+          IFS=$' \t\n'
+          set -f
+          slicc_tokens=(${SLICC_PIPELINE_SECRETS//[$'\r\v\f']/ })
+          set +f
+          slicc_count=${#slicc_tokens[@]}
+          slicc_errors=()
+          slicc_names=()
+          if [ "$slicc_count" -eq 0 ]; then
+            if [ -n "$SLICC_PIPELINE_SECRETS" ]; then slicc_errors+=("$slicc_input is set but names no secret"); fi
+          elif [ "$slicc_count" -gt "$slicc_slots" ]; then
+            slicc_errors+=("$slicc_input names $slicc_count secrets, more than its $slicc_slots slots, ${slicc_family}1 to $slicc_family$slicc_slots")
+          else
+            for slicc_at in "${!slicc_tokens[@]}"; do
+              slicc_entry="entry $((slicc_at + 1)) of $slicc_input"
+              slicc_token=${slicc_tokens[slicc_at]}
+              slicc_name=
+              if [[ $slicc_token =~ $slicc_name_pattern ]]; then
+                for ((slicc_char_at = 0; slicc_char_at < ${#slicc_token}; slicc_char_at++)); do
+                  slicc_char=${slicc_token:slicc_char_at:1}
+                  slicc_before=${slicc_lower%%"$slicc_char"*}
+                  if [ "${#slicc_before}" -lt "${#slicc_lower}" ]; then slicc_char=${slicc_upper:${#slicc_before}:1}; fi
+                  slicc_name+=$slicc_char
+                done
+              fi
+              if ! [[ -n $slicc_name && $slicc_name =~ $slicc_upper_pattern ]]; then
+                slicc_errors+=("$slicc_entry is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters")
+              elif [[ $slicc_own == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which no caller command gets")
+              elif [[ $slicc_reserved == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is a name the step, the shell or the runner uses, so $slicc_input can't name it")
+              elif [[ $slicc_name =~ $slicc_prefixes ]]; then
+                slicc_errors+=("$slicc_entry starts with a prefix the step, the shell or the runner uses, so $slicc_input can't name it")
+              else
+                for slicc_seen in "${!slicc_names[@]}"; do
+                  if [ "${slicc_names[slicc_seen]}" = "$slicc_name" ]; then
+                    slicc_errors+=("$slicc_entry repeats entry $((slicc_seen + 1)), and each entry takes its own slot")
+                    continue 2
+                  fi
+                done
+                slicc_names[slicc_at]=$slicc_name
+              fi
+            done
           fi
-          exit "$status"
+          for ((slicc_slot = slicc_count + 1; slicc_slot <= slicc_slots; slicc_slot++)); do
+            slicc_var=$slicc_family$slicc_slot
+            if [ -n "${!slicc_var-}" ]; then
+              slicc_errors+=("$slicc_var has a value, but $slicc_input has no entry $slicc_slot")
+            fi
+          done
+          slicc_values=()
+          if [ "${#slicc_errors[@]}" -eq 0 ]; then
+            for slicc_at in "${!slicc_names[@]}"; do
+              slicc_var=$slicc_family$((slicc_at + 1))
+              slicc_values[slicc_at]=${!slicc_var-}
+              if [ -z "${slicc_values[slicc_at]}" ]; then
+                slicc_line="entry $((slicc_at + 1)) of $slicc_input has no value in $slicc_var, $slicc_without"
+                if [ "$slicc_level" = error ]; then slicc_errors+=("$slicc_line"); else echo "::warning title=$slicc_title::$slicc_line" >&2; fi
+              fi
+            done
+          fi
+          if [ "${#slicc_errors[@]}" -gt 0 ]; then
+            for slicc_error in "${slicc_errors[@]}"; do echo "::error title=$slicc_title::$slicc_error" >&2; done
+            exit 1
+          fi
+          unset -v SLICC_PIPELINE_SECRETS "${slicc_names[@]}"
+          for ((slicc_slot = 1; slicc_slot <= slicc_slots; slicc_slot++)); do unset -v "$slicc_family$slicc_slot"; done
+          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var slicc_line slicc_input slicc_title slicc_family slicc_level slicc_without
+          for slicc_at in "${!slicc_names[@]}"; do
+            if [ -n "${slicc_values[slicc_at]}" ]; then export "${slicc_names[slicc_at]}=${slicc_values[slicc_at]}"; fi
+          done
+          unset -v slicc_at slicc_names slicc_values
+          bash -eo pipefail -c "$DEPLOY"
 
       - id: publish
         name: Publish the environment url
         if: always()
         continue-on-error: true
+        env:
+          OUTCOME: ${{ steps.deploy.outcome }}
+          RAW: ${{ steps.deploy.outputs.url }}
         run: |
           set +e
           node --input-type=module <<'EOF'
-          import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync, rmSync } from 'node:fs';
-          const { GITHUB_OUTPUT, SLICC_PIPELINE_ENVIRONMENT_URL_FILE: file } = process.env;
+          import { appendFileSync } from 'node:fs';
+          const { GITHUB_OUTPUT, OUTCOME, RAW } = process.env;
           const limit = 2048;
-          let raw = '';
-          let owned = false;
-          try {
-            if (file) {
-              const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-              try {
-                const stat = fstatSync(fd);
-                owned = stat.isFile() && stat.uid === (process.getuid?.() ?? stat.uid);
-                if (owned) raw = readFileSync(fd, 'utf8');
-              } finally {
-                closeSync(fd);
-              }
-            }
-          } catch {
-            raw = '';
-          }
-          try {
-            if (owned) rmSync(file, { force: true });
-          } catch {}
+          const raw = OUTCOME === 'success' ? (RAW ?? '') : '';
           const clean = () => {
             if (!raw || raw.length > limit || /[\u0000-\u001f\u007f-\u009f]/.test(raw)) return '';
             try {
@@ -690,7 +698,7 @@ jobs:
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
-          SLICC_TEST_SECRETS: ${{ inputs.test-secrets }}
+          SLICC_PIPELINE_SECRETS: ${{ inputs.test-secrets }}
           PIPELINE_TEST_SECRET_1: ${{ secrets.PIPELINE_TEST_SECRET_1 }}
           PIPELINE_TEST_SECRET_2: ${{ secrets.PIPELINE_TEST_SECRET_2 }}
           PIPELINE_TEST_SECRET_3: ${{ secrets.PIPELINE_TEST_SECRET_3 }}
@@ -700,28 +708,33 @@ jobs:
           PIPELINE_TEST_SECRET_7: ${{ secrets.PIPELINE_TEST_SECRET_7 }}
           PIPELINE_TEST_SECRET_8: ${{ secrets.PIPELINE_TEST_SECRET_8 }}
         run: |
+          slicc_input=test-secrets
+          slicc_title='Test secrets'
+          slicc_family=PIPELINE_TEST_SECRET_
+          slicc_level=warning
+          slicc_without='so the tests run without it'
           slicc_upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ
           slicc_lower=abcdefghijklmnopqrstuvwxyz
           slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
           slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
           slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
-          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP CI SLICC_HEADLESS SLICC_NICE SLICC_PROFILE PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES "
-          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_TEST_SECRET_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_|NPM_CONFIG_)"
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP CI SLICC_HEADLESS SLICC_NICE SLICC_PROFILE PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES DEPLOY AFTER_RELEASE RELEASE_VERSION REAL_GIT REAL_NPM GIT_RETRY_DELAY_MS NPM_RETRY_DELAY_MS "
+          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_|NPM_CONFIG_)"
           slicc_slots=8
           IFS=$' \t\n'
           set -f
-          slicc_tokens=(${SLICC_TEST_SECRETS//[$'\r\v\f']/ })
+          slicc_tokens=(${SLICC_PIPELINE_SECRETS//[$'\r\v\f']/ })
           set +f
           slicc_count=${#slicc_tokens[@]}
           slicc_errors=()
           slicc_names=()
           if [ "$slicc_count" -eq 0 ]; then
-            slicc_errors+=("test-secrets is set but names no secret")
+            if [ -n "$SLICC_PIPELINE_SECRETS" ]; then slicc_errors+=("$slicc_input is set but names no secret"); fi
           elif [ "$slicc_count" -gt "$slicc_slots" ]; then
-            slicc_errors+=("test-secrets names $slicc_count secrets, more than its $slicc_slots slots, PIPELINE_TEST_SECRET_1 to PIPELINE_TEST_SECRET_$slicc_slots")
+            slicc_errors+=("$slicc_input names $slicc_count secrets, more than its $slicc_slots slots, ${slicc_family}1 to $slicc_family$slicc_slots")
           else
             for slicc_at in "${!slicc_tokens[@]}"; do
-              slicc_entry="entry $((slicc_at + 1)) of test-secrets"
+              slicc_entry="entry $((slicc_at + 1)) of $slicc_input"
               slicc_token=${slicc_tokens[slicc_at]}
               slicc_name=
               if [[ $slicc_token =~ $slicc_name_pattern ]]; then
@@ -735,11 +748,11 @@ jobs:
               if ! [[ -n $slicc_name && $slicc_name =~ $slicc_upper_pattern ]]; then
                 slicc_errors+=("$slicc_entry is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters")
               elif [[ $slicc_own == *" $slicc_name "* ]]; then
-                slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which never reach the tests")
+                slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which no caller command gets")
               elif [[ $slicc_reserved == *" $slicc_name "* ]]; then
-                slicc_errors+=("$slicc_name is a name the step, the shell or the runner uses, so it can't be a test secret")
+                slicc_errors+=("$slicc_name is a name the step, the shell or the runner uses, so $slicc_input can't name it")
               elif [[ $slicc_name =~ $slicc_prefixes ]]; then
-                slicc_errors+=("$slicc_entry starts with a prefix the step, the shell or the runner uses, so it can't be a test secret")
+                slicc_errors+=("$slicc_entry starts with a prefix the step, the shell or the runner uses, so $slicc_input can't name it")
               else
                 for slicc_seen in "${!slicc_names[@]}"; do
                   if [ "${slicc_names[slicc_seen]}" = "$slicc_name" ]; then
@@ -752,25 +765,29 @@ jobs:
             done
           fi
           for ((slicc_slot = slicc_count + 1; slicc_slot <= slicc_slots; slicc_slot++)); do
-            slicc_var=PIPELINE_TEST_SECRET_$slicc_slot
+            slicc_var=$slicc_family$slicc_slot
             if [ -n "${!slicc_var-}" ]; then
-              slicc_errors+=("$slicc_var has a value, but test-secrets has no entry $slicc_slot")
+              slicc_errors+=("$slicc_var has a value, but $slicc_input has no entry $slicc_slot")
             fi
           done
+          slicc_values=()
+          if [ "${#slicc_errors[@]}" -eq 0 ]; then
+            for slicc_at in "${!slicc_names[@]}"; do
+              slicc_var=$slicc_family$((slicc_at + 1))
+              slicc_values[slicc_at]=${!slicc_var-}
+              if [ -z "${slicc_values[slicc_at]}" ]; then
+                slicc_line="entry $((slicc_at + 1)) of $slicc_input has no value in $slicc_var, $slicc_without"
+                if [ "$slicc_level" = error ]; then slicc_errors+=("$slicc_line"); else echo "::warning title=$slicc_title::$slicc_line" >&2; fi
+              fi
+            done
+          fi
           if [ "${#slicc_errors[@]}" -gt 0 ]; then
-            for slicc_error in "${slicc_errors[@]}"; do echo "::error title=Test secrets::$slicc_error" >&2; done
+            for slicc_error in "${slicc_errors[@]}"; do echo "::error title=$slicc_title::$slicc_error" >&2; done
             exit 1
           fi
-          slicc_values=()
-          for slicc_at in "${!slicc_names[@]}"; do
-            slicc_var=PIPELINE_TEST_SECRET_$((slicc_at + 1))
-            slicc_values[slicc_at]=${!slicc_var-}
-            if [ -z "${slicc_values[slicc_at]}" ]; then
-              echo "::warning title=Test secrets::entry $((slicc_at + 1)) of test-secrets has no value in $slicc_var, so the tests run without it" >&2
-            fi
-          done
-          unset -v SLICC_TEST_SECRETS PIPELINE_TEST_SECRET_1 PIPELINE_TEST_SECRET_2 PIPELINE_TEST_SECRET_3 PIPELINE_TEST_SECRET_4 PIPELINE_TEST_SECRET_5 PIPELINE_TEST_SECRET_6 PIPELINE_TEST_SECRET_7 PIPELINE_TEST_SECRET_8 "${slicc_names[@]}"
-          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var
+          unset -v SLICC_PIPELINE_SECRETS "${slicc_names[@]}"
+          for ((slicc_slot = 1; slicc_slot <= slicc_slots; slicc_slot++)); do unset -v "$slicc_family$slicc_slot"; done
+          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var slicc_line slicc_input slicc_title slicc_family slicc_level slicc_without
           shard=node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs
           [ -f "$shard" ] || shard=harness/shard.cjs
           if [ ! -f "$shard" ]; then
@@ -1648,28 +1665,100 @@ jobs:
 
       - run: npm ci
 
-      - name: Release secrets as environment variables
-        if: inputs.release-secrets != ''
-        env:
-          SECRETS: ${{ toJSON(secrets) }}
-          RELEASE_SECRETS: ${{ inputs.release-secrets }}
-        run: |
-          node --input-type=module >> "$GITHUB_ENV" <<'EOF'
-          const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
-          const names = process.env.RELEASE_SECRETS.toUpperCase().split(/\s+/).filter(Boolean);
-          const slots = names.flatMap((name, at) => (name.startsWith('PIPELINE_') ? [at + 1] : []));
-          for (const at of slots) console.error(`::error title=Release secrets::entry ${at} of release-secrets starts with a prefix the pipeline keeps for its own secrets, so the step exports nothing`);
-          if (slots.length > 0) process.exit(1);
-          const only = new Set(names);
-          for (const [key, value] of Object.entries(JSON.parse(process.env.SECRETS))) {
-            if (!own.has(key) && only.has(key)) process.stdout.write(`${key}<<SLICC_EOF\n${value}\nSLICC_EOF\n`);
-          }
-          EOF
-
       - name: semantic-release
+        shell: /bin/bash -p -e {0}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SLICC_PIPELINE_SECRETS: ${{ inputs.release-secrets }}
+          PIPELINE_RELEASE_SECRET_1: ${{ secrets.PIPELINE_RELEASE_SECRET_1 }}
+          PIPELINE_RELEASE_SECRET_2: ${{ secrets.PIPELINE_RELEASE_SECRET_2 }}
+          PIPELINE_RELEASE_SECRET_3: ${{ secrets.PIPELINE_RELEASE_SECRET_3 }}
+          PIPELINE_RELEASE_SECRET_4: ${{ secrets.PIPELINE_RELEASE_SECRET_4 }}
+          PIPELINE_RELEASE_SECRET_5: ${{ secrets.PIPELINE_RELEASE_SECRET_5 }}
+          PIPELINE_RELEASE_SECRET_6: ${{ secrets.PIPELINE_RELEASE_SECRET_6 }}
+          PIPELINE_RELEASE_SECRET_7: ${{ secrets.PIPELINE_RELEASE_SECRET_7 }}
+          PIPELINE_RELEASE_SECRET_8: ${{ secrets.PIPELINE_RELEASE_SECRET_8 }}
         run: |
+          slicc_input=release-secrets
+          slicc_title='Release secrets'
+          slicc_family=PIPELINE_RELEASE_SECRET_
+          slicc_level=error
+          slicc_without='so the release stops before semantic-release runs'
+          slicc_upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+          slicc_lower=abcdefghijklmnopqrstuvwxyz
+          slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
+          slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
+          slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP CI SLICC_HEADLESS SLICC_NICE SLICC_PROFILE PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES DEPLOY AFTER_RELEASE RELEASE_VERSION REAL_GIT REAL_NPM GIT_RETRY_DELAY_MS NPM_RETRY_DELAY_MS "
+          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_|NPM_CONFIG_)"
+          slicc_slots=8
+          IFS=$' \t\n'
+          set -f
+          slicc_tokens=(${SLICC_PIPELINE_SECRETS//[$'\r\v\f']/ })
+          set +f
+          slicc_count=${#slicc_tokens[@]}
+          slicc_errors=()
+          slicc_names=()
+          if [ "$slicc_count" -eq 0 ]; then
+            if [ -n "$SLICC_PIPELINE_SECRETS" ]; then slicc_errors+=("$slicc_input is set but names no secret"); fi
+          elif [ "$slicc_count" -gt "$slicc_slots" ]; then
+            slicc_errors+=("$slicc_input names $slicc_count secrets, more than its $slicc_slots slots, ${slicc_family}1 to $slicc_family$slicc_slots")
+          else
+            for slicc_at in "${!slicc_tokens[@]}"; do
+              slicc_entry="entry $((slicc_at + 1)) of $slicc_input"
+              slicc_token=${slicc_tokens[slicc_at]}
+              slicc_name=
+              if [[ $slicc_token =~ $slicc_name_pattern ]]; then
+                for ((slicc_char_at = 0; slicc_char_at < ${#slicc_token}; slicc_char_at++)); do
+                  slicc_char=${slicc_token:slicc_char_at:1}
+                  slicc_before=${slicc_lower%%"$slicc_char"*}
+                  if [ "${#slicc_before}" -lt "${#slicc_lower}" ]; then slicc_char=${slicc_upper:${#slicc_before}:1}; fi
+                  slicc_name+=$slicc_char
+                done
+              fi
+              if ! [[ -n $slicc_name && $slicc_name =~ $slicc_upper_pattern ]]; then
+                slicc_errors+=("$slicc_entry is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters")
+              elif [[ $slicc_own == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which no caller command gets")
+              elif [[ $slicc_reserved == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is a name the step, the shell or the runner uses, so $slicc_input can't name it")
+              elif [[ $slicc_name =~ $slicc_prefixes ]]; then
+                slicc_errors+=("$slicc_entry starts with a prefix the step, the shell or the runner uses, so $slicc_input can't name it")
+              else
+                for slicc_seen in "${!slicc_names[@]}"; do
+                  if [ "${slicc_names[slicc_seen]}" = "$slicc_name" ]; then
+                    slicc_errors+=("$slicc_entry repeats entry $((slicc_seen + 1)), and each entry takes its own slot")
+                    continue 2
+                  fi
+                done
+                slicc_names[slicc_at]=$slicc_name
+              fi
+            done
+          fi
+          for ((slicc_slot = slicc_count + 1; slicc_slot <= slicc_slots; slicc_slot++)); do
+            slicc_var=$slicc_family$slicc_slot
+            if [ -n "${!slicc_var-}" ]; then
+              slicc_errors+=("$slicc_var has a value, but $slicc_input has no entry $slicc_slot")
+            fi
+          done
+          slicc_values=()
+          if [ "${#slicc_errors[@]}" -eq 0 ]; then
+            for slicc_at in "${!slicc_names[@]}"; do
+              slicc_var=$slicc_family$((slicc_at + 1))
+              slicc_values[slicc_at]=${!slicc_var-}
+              if [ -z "${slicc_values[slicc_at]}" ]; then
+                slicc_line="entry $((slicc_at + 1)) of $slicc_input has no value in $slicc_var, $slicc_without"
+                if [ "$slicc_level" = error ]; then slicc_errors+=("$slicc_line"); else echo "::warning title=$slicc_title::$slicc_line" >&2; fi
+              fi
+            done
+          fi
+          if [ "${#slicc_errors[@]}" -gt 0 ]; then
+            for slicc_error in "${slicc_errors[@]}"; do echo "::error title=$slicc_title::$slicc_error" >&2; done
+            exit 1
+          fi
+          unset -v SLICC_PIPELINE_SECRETS "${slicc_names[@]}"
+          for ((slicc_slot = 1; slicc_slot <= slicc_slots; slicc_slot++)); do unset -v "$slicc_family$slicc_slot"; done
+          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var slicc_line slicc_input slicc_title slicc_family slicc_level slicc_without
           shim="$RUNNER_TEMP/git-retry"
           mkdir -p "$shim"
           cat > "$shim/git" <<'EOF'
@@ -1749,7 +1838,15 @@ jobs:
             trap 'rm -f "$npm_bin"' EXIT
           fi
           ln -s "$shim/npm" "$npm_bin"
+          status=0
+          (
+          for slicc_at in "${!slicc_names[@]}"; do
+            if [ -n "${slicc_values[slicc_at]}" ]; then export "${slicc_names[slicc_at]}=${slicc_values[slicc_at]}"; fi
+          done
+          unset -v slicc_at slicc_names slicc_values
           REAL_GIT="$(command -v git)" REAL_NPM="$real_npm" PATH="$shim:$PATH" npx semantic-release
+          ) || status=$?
+          exit "$status"
 
       - id: released
         if: ${{ !cancelled() && inputs.attest != '' }}
@@ -1789,15 +1886,109 @@ jobs:
 
       - name: After release
         if: inputs.after-release != ''
+        shell: /bin/bash -p -e {0}
         env:
           AFTER_RELEASE: ${{ inputs.after-release }}
+          SLICC_PIPELINE_SECRETS: ${{ inputs.release-secrets }}
+          PIPELINE_RELEASE_SECRET_1: ${{ secrets.PIPELINE_RELEASE_SECRET_1 }}
+          PIPELINE_RELEASE_SECRET_2: ${{ secrets.PIPELINE_RELEASE_SECRET_2 }}
+          PIPELINE_RELEASE_SECRET_3: ${{ secrets.PIPELINE_RELEASE_SECRET_3 }}
+          PIPELINE_RELEASE_SECRET_4: ${{ secrets.PIPELINE_RELEASE_SECRET_4 }}
+          PIPELINE_RELEASE_SECRET_5: ${{ secrets.PIPELINE_RELEASE_SECRET_5 }}
+          PIPELINE_RELEASE_SECRET_6: ${{ secrets.PIPELINE_RELEASE_SECRET_6 }}
+          PIPELINE_RELEASE_SECRET_7: ${{ secrets.PIPELINE_RELEASE_SECRET_7 }}
+          PIPELINE_RELEASE_SECRET_8: ${{ secrets.PIPELINE_RELEASE_SECRET_8 }}
         run: |
+          slicc_input=release-secrets
+          slicc_title='Release secrets'
+          slicc_family=PIPELINE_RELEASE_SECRET_
+          slicc_level=error
+          slicc_without='so after-release does not run'
+          slicc_upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+          slicc_lower=abcdefghijklmnopqrstuvwxyz
+          slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
+          slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
+          slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP CI SLICC_HEADLESS SLICC_NICE SLICC_PROFILE PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH NODE_DEBUG NODE_DEBUG_NATIVE NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_EXTRA_CA_CERTS NODE_PENDING_DEPRECATION NODE_PENDING_PIPE_INSTANCES NODE_PRESERVE_SYMLINKS NODE_REDIRECT_WARNINGS NODE_REPL_EXTERNAL_MODULE NODE_REPL_HISTORY NODE_REPL_MODE NODE_SKIP_PLATFORM_CHECK NODE_TLS_REJECT_UNAUTHORIZED NODE_V8_COVERAGE NODE_NO_WARNINGS NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE NODE_COMPILE_CACHE_READONLY NODE_DISABLE_COMPILE_CACHE NODE_UNIQUE_ID NODE_TEST_CONTEXT NODE_NO_READLINE NODE_DISABLE_COLORS NODE_ICU_DATA NODE_USE_ENV_PROXY NODE_USE_SYSTEM_CA UV_THREADPOOL_SIZE FORCE_COLOR NO_COLOR OPENSSL_CONF SSL_CERT_DIR SSL_CERT_FILE POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PS0 PS3 MAIL MAILCHECK MAILPATH HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS TEXTDOMAIN TEXTDOMAINDIR POSIX_PEDANTIC COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES DEPLOY AFTER_RELEASE RELEASE_VERSION REAL_GIT REAL_NPM GIT_RETRY_DELAY_MS NPM_RETRY_DELAY_MS "
+          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_|BASH|LD_|DYLD_|LC_|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_|NPM_CONFIG_)"
+          slicc_slots=8
+          IFS=$' \t\n'
+          set -f
+          slicc_tokens=(${SLICC_PIPELINE_SECRETS//[$'\r\v\f']/ })
+          set +f
+          slicc_count=${#slicc_tokens[@]}
+          slicc_errors=()
+          slicc_names=()
+          if [ "$slicc_count" -eq 0 ]; then
+            if [ -n "$SLICC_PIPELINE_SECRETS" ]; then slicc_errors+=("$slicc_input is set but names no secret"); fi
+          elif [ "$slicc_count" -gt "$slicc_slots" ]; then
+            slicc_errors+=("$slicc_input names $slicc_count secrets, more than its $slicc_slots slots, ${slicc_family}1 to $slicc_family$slicc_slots")
+          else
+            for slicc_at in "${!slicc_tokens[@]}"; do
+              slicc_entry="entry $((slicc_at + 1)) of $slicc_input"
+              slicc_token=${slicc_tokens[slicc_at]}
+              slicc_name=
+              if [[ $slicc_token =~ $slicc_name_pattern ]]; then
+                for ((slicc_char_at = 0; slicc_char_at < ${#slicc_token}; slicc_char_at++)); do
+                  slicc_char=${slicc_token:slicc_char_at:1}
+                  slicc_before=${slicc_lower%%"$slicc_char"*}
+                  if [ "${#slicc_before}" -lt "${#slicc_lower}" ]; then slicc_char=${slicc_upper:${#slicc_before}:1}; fi
+                  slicc_name+=$slicc_char
+                done
+              fi
+              if ! [[ -n $slicc_name && $slicc_name =~ $slicc_upper_pattern ]]; then
+                slicc_errors+=("$slicc_entry is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters")
+              elif [[ $slicc_own == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is one of the pipeline's own secrets, which no caller command gets")
+              elif [[ $slicc_reserved == *" $slicc_name "* ]]; then
+                slicc_errors+=("$slicc_name is a name the step, the shell or the runner uses, so $slicc_input can't name it")
+              elif [[ $slicc_name =~ $slicc_prefixes ]]; then
+                slicc_errors+=("$slicc_entry starts with a prefix the step, the shell or the runner uses, so $slicc_input can't name it")
+              else
+                for slicc_seen in "${!slicc_names[@]}"; do
+                  if [ "${slicc_names[slicc_seen]}" = "$slicc_name" ]; then
+                    slicc_errors+=("$slicc_entry repeats entry $((slicc_seen + 1)), and each entry takes its own slot")
+                    continue 2
+                  fi
+                done
+                slicc_names[slicc_at]=$slicc_name
+              fi
+            done
+          fi
+          for ((slicc_slot = slicc_count + 1; slicc_slot <= slicc_slots; slicc_slot++)); do
+            slicc_var=$slicc_family$slicc_slot
+            if [ -n "${!slicc_var-}" ]; then
+              slicc_errors+=("$slicc_var has a value, but $slicc_input has no entry $slicc_slot")
+            fi
+          done
+          slicc_values=()
+          if [ "${#slicc_errors[@]}" -eq 0 ]; then
+            for slicc_at in "${!slicc_names[@]}"; do
+              slicc_var=$slicc_family$((slicc_at + 1))
+              slicc_values[slicc_at]=${!slicc_var-}
+              if [ -z "${slicc_values[slicc_at]}" ]; then
+                slicc_line="entry $((slicc_at + 1)) of $slicc_input has no value in $slicc_var, $slicc_without"
+                if [ "$slicc_level" = error ]; then slicc_errors+=("$slicc_line"); else echo "::warning title=$slicc_title::$slicc_line" >&2; fi
+              fi
+            done
+          fi
+          if [ "${#slicc_errors[@]}" -gt 0 ]; then
+            for slicc_error in "${slicc_errors[@]}"; do echo "::error title=$slicc_title::$slicc_error" >&2; done
+            exit 1
+          fi
+          unset -v SLICC_PIPELINE_SECRETS "${slicc_names[@]}"
+          for ((slicc_slot = 1; slicc_slot <= slicc_slots; slicc_slot++)); do unset -v "$slicc_family$slicc_slot"; done
+          unset -v slicc_upper slicc_lower slicc_name_pattern slicc_upper_pattern slicc_own slicc_reserved slicc_prefixes slicc_slots slicc_tokens slicc_count slicc_errors slicc_error slicc_at slicc_entry slicc_token slicc_char_at slicc_char slicc_before slicc_name slicc_seen slicc_slot slicc_var slicc_line slicc_input slicc_title slicc_family slicc_level slicc_without
           git fetch --tags --force --quiet origin
           RELEASE_VERSION=$(git tag --points-at HEAD --list 'v*' | sed 's/^v//' | sort -V | tail -1)
           if [ -z "$RELEASE_VERSION" ]; then
             echo "no release on $GITHUB_SHA, so after-release doesn't run"
             exit 0
           fi
+          for slicc_at in "${!slicc_names[@]}"; do
+            if [ -n "${slicc_values[slicc_at]}" ]; then export "${slicc_names[slicc_at]}=${slicc_values[slicc_at]}"; fi
+          done
+          unset -v slicc_at slicc_names slicc_values
           export RELEASE_VERSION
           bash -eo pipefail -c "$AFTER_RELEASE"
 
