@@ -68,7 +68,8 @@ test("a caller's command fails on its first failing line, pipes included", () =>
   const calls = [
     ...text.matchAll(/bash (?:[-\w]+ )*?-c "\$(LINT|DEPLOY|TEST|REVIEW_BROWSER|AFTER_RELEASE)"/g),
   ];
-  assert.equal(calls.length, 5, calls.map((m) => m[0]).join());
+  assert.equal(calls.length, 6, calls.map((m) => m[0]).join());
+  assert.equal(calls.filter((m) => m[1] === 'TEST').length, 2);
   for (const [call] of calls) assert.match(call, /^bash -eo pipefail -c /, call);
 });
 

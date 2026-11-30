@@ -41,7 +41,7 @@ function step(jobName, marker) {
   assert.ok(found, `no step with ${marker} in ${jobName}`);
   const lines = found.split('\n');
   const at = lines.findIndex((line) => /^ {8}run: /.test(line));
-  if (!/^run: (&[\w-]+ )?\|$/.test(lines[at].trim())) return lines[at].trim().slice('run: '.length);
+  if (lines[at].trim() !== 'run: |') return lines[at].trim().slice('run: '.length);
   const body = [];
   for (const line of lines.slice(at + 1)) {
     if (line.trim() && !line.startsWith('          ')) break;

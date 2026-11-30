@@ -36,7 +36,7 @@ function block(lines, key) {
   const map = {};
   for (const line of lines.slice(at + 1)) {
     if (line.startsWith('            ')) continue;
-    const entry = /^ {10}([A-Za-z_-]+): (.*)$/.exec(line);
+    const entry = /^ {10}([A-Za-z0-9_-]+): (.*)$/.exec(line);
     if (!entry) break;
     map[entry[1]] = /^'.*'$/.test(entry[2]) ? entry[2].slice(1, -1) : entry[2];
   }

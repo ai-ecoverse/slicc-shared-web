@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
+  constants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -11,18 +13,26 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { evaluate, job, steps } from './pipeline-steps.mjs';
+import { evaluate, job, jobEnv, steps } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const workflow = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
+const linux = process.platform === 'linux';
 const dirs = [];
+const pids = new Set();
 after(() => {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
   for (const dir of dirs) {
     try {
       chmodSync(dir, 0o700);
@@ -37,8 +47,8 @@ function scratch() {
   return dir;
 }
 
-const carrier = 'SLICC_TEST_SECRETS_JSON';
 const input = 'SLICC_TEST_SECRETS';
+const slots = Array.from({ length: 8 }, (_, at) => `PIPELINE_TEST_SECRET_${at + 1}`);
 const root0 = process.getuid?.() === 0;
 const testSteps = steps('test');
 const integration = testSteps.filter((step) => step.name === 'Integration tests');
@@ -46,6 +56,15 @@ const [plain, secret] = integration;
 const jobs = [
   ...workflow.slice(workflow.indexOf('\njobs:\n')).matchAll(/^ {2}([a-z][\w-]*):$/gm),
 ].map((match) => match[1]);
+const shellLine = secret.lines.map((line) => /^ {8}shell: (.+)$/.exec(line)?.[1]).find(Boolean);
+const which = (name, path = process.env.PATH) =>
+  spawnSync('/bin/sh', ['-c', `command -v ${name}`], {
+    env: { PATH: path },
+    encoding: 'utf8',
+  }).stdout.trim();
+const binBash = spawnSync('/bin/bash', ['-c', 'echo "${BASH_VERSINFO[0]}"'], { encoding: 'utf8' });
+const stepBash = Number(binBash.stdout) >= 4 ? '/bin/bash' : which('bash');
+const realSleep = which('sleep');
 
 const today = {
   TEST: '${{ inputs.test }}',
@@ -62,28 +81,25 @@ const today = {
   TIMEOUT_MINUTES: '${{ inputs.timeout-minutes }}',
 };
 const todayScript = '38d7fcc96d2a4f9033e39368ce5b32db1d9663e181714e4ef4a219b12923f59e';
+const command =
+  'if [ "$FLAKY_RETRY" -gt 0 ]; then\n  node "$RUNNER_TEMP/slicc-flaky.mjs" retry\nelse\n  bash -eo pipefail -c "$TEST"\nfi';
+const exportBlock =
+  'for slicc_at in "${!slicc_names[@]}"; do\n  if [ -n "${slicc_values[slicc_at]}" ]; then export "${slicc_names[slicc_at]}=${slicc_values[slicc_at]}"; fi\ndone\nunset -v slicc_at slicc_names slicc_values\n';
 
 const mark = (name) => `${name.toLowerCase()}-${randomBytes(8).toString('hex')}`;
-const own = {
-  github_token: mark('gh'),
-  AWS_BEARER_TOKEN_BEDROCK: mark('bedrock'),
-  SLICC_ISSUES_TOKEN: mark('issues'),
-  CLOUDFLARE_API_TOKEN: mark('cloudflare'),
-};
 const long = `L${'A'.repeat(99)}`;
-const secrets = {
-  ...own,
+const values = {
   DECLARED: mark('declared'),
   SECOND: mark('second'),
-  UNDECLARED: mark('undeclared'),
+  THIRD: mark('third'),
   MULTI: `${mark('multi')}\n${mark('line')}`,
   EQUALS: `a=b=${mark('equals')}`,
   SPACED: ` ${mark('spaced')} \t`,
-  EMPTY: '',
+  HEREDOC: `${mark('heredoc')}\nEOF\nPATH=/nowhere\nSLICC_EOF\n<<EOF\n'"$(id)\`id\`\\`,
   [long]: mark('long'),
 };
-const values = (object) =>
-  Object.values(object)
+const pieces = (list) =>
+  list
     .filter(Boolean)
     .flatMap((value) => [value, ...value.split('\n')])
     .filter((value) => value.trim().length > 6);
@@ -95,11 +111,11 @@ const linux = process.platform === 'linux';
 const parent = (pid) =>
   linux
     ? Number(readFileSync('/proc/' + pid + '/stat', 'utf8').replace(/^[\\s\\S]*\\) /, '').split(' ')[1])
-    : Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
+    : Number(execFileSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
 const environ = (pid) =>
   linux
     ? readFileSync('/proc/' + pid + '/environ', 'latin1')
-    : execFileSync('ps', ['-wwE', '-o', 'command=', '-p', String(pid)], { encoding: 'latin1' });
+    : execFileSync('/bin/ps', ['-wwE', '-o', 'command=', '-p', String(pid)], { encoding: 'latin1' });
 const chain = [];
 for (let pid = process.pid; pid > 1 && pid !== Number(stop) && chain.length < 20; pid = parent(pid)) {
   chain.push({ pid, environ: environ(pid) });
@@ -127,7 +143,7 @@ function wide(text) {
   ];
 }
 
-const runnerFiles = ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY'];
+const runnerFiles = ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_PATH'];
 
 function prepare(path, state) {
   if (state.kind === 'absent' || state.kind === 'unset') return;
@@ -178,6 +194,54 @@ function files(dir, skip) {
   return found;
 }
 
+function holders(needles) {
+  const found = [];
+  if (linux) {
+    for (const name of readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      let text;
+      try {
+        text = readFileSync(`/proc/${name}/environ`, 'latin1');
+      } catch {
+        continue;
+      }
+      if (needles.some((needle) => text.includes(needle))) found.push(Number(name));
+    }
+    return found;
+  }
+  const listing = execFileSync('/bin/ps', ['-wwE', '-axo', 'pid=,command='], {
+    encoding: 'latin1',
+    maxBuffer: 1 << 28,
+  });
+  for (const line of listing.split('\n')) {
+    if (needles.some((needle) => line.includes(needle)))
+      found.push(Number(line.trim().split(' ')[0]));
+  }
+  return found.filter((pid) => pid !== process.pid);
+}
+
+function fakes(dir) {
+  const bin = join(dir, 'fake-bin');
+  mkdirSync(bin);
+  const pidfile = join(dir, 'xvfb.pid');
+  writeFileSync(
+    join(bin, 'Xvfb'),
+    `#!/bin/bash -p\nprintf '%s\\n' "$$" > ${quote(pidfile)}\nexec ${quote(realSleep)} 60\n`,
+    { mode: 0o755 }
+  );
+  writeFileSync(join(bin, 'sleep'), '#!/bin/bash -p\nexit 0\n', { mode: 0o755 });
+  return { bin, pidfile };
+}
+
+function settle(path) {
+  for (
+    let at = 0;
+    at < 60 && !(existsSync(path) && readFileSync(path, 'utf8').endsWith('\n'));
+    at += 1
+  )
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
+
 function run(options = {}) {
   const step = options.step ?? secret;
   const dir = scratch();
@@ -192,11 +256,11 @@ function run(options = {}) {
   const out = join(dir, 'dump.json');
   const script = join(dir, 'step.sh');
   writeFileSync(script, `${step.run}\n`);
+  const fake = fakes(dir);
   const state = options.state ?? { kind: 'file', bytes: '' };
   const env = {
-    PATH: options.path ?? process.env.PATH,
+    PATH: `${options.prefixPath ? `${options.prefixPath}:` : ''}${fake.bin}:${options.path ?? process.env.PATH}`,
     HOME: process.env.HOME,
-    DISPLAY: ':0',
     TEST: options.test ?? `${options.prefix ?? ''}${dump(out, options.code ?? 0)}`,
     GLOB: 'test/none/*.test.mjs',
     FILES: '',
@@ -220,16 +284,33 @@ function run(options = {}) {
     prepare(paths[name], state);
     if (state.kind !== 'unset') env[name] = paths[name];
   }
-  if (step === secret && !options.noCarrier) {
+  const given = options.slots ?? [values.DECLARED];
+  if (step === secret) {
     env[input] = options.names ?? 'DECLARED';
-    env[carrier] = options.carrier ?? JSON.stringify(options.secrets ?? secrets);
+    for (const [at, slot] of slots.entries()) env[slot] = given[at] ?? '';
   }
   Object.assign(env, options.env);
-  const args = options.inline ? ['-e', '-o', 'pipefail', '-c', step.run] : ['-e', script];
-  const result = spawnSync('bash', args, { cwd: work, env, encoding: 'utf8' });
+  const [shell, ...flags] =
+    step === secret ? shellLine.replace(' {0}', '').split(' ') : ['bash', '-e'];
+  const args = [...flags, script];
+  const result = spawnSync(step === secret ? stepBash : shell, args, {
+    cwd: work,
+    env,
+    encoding: 'utf8',
+  });
+  const pidfile = options.pidfile ?? fake.pidfile;
+  if (existsSync(out)) settle(pidfile);
+  const xvfb = existsSync(pidfile) ? Number(readFileSync(pidfile, 'utf8')) : undefined;
+  if (xvfb) pids.add(xvfb);
+  const held = options.holders ? holders(pieces(given)) : undefined;
+  if (xvfb) {
+    try {
+      process.kill(xvfb, 'SIGKILL');
+    } catch {}
+  }
   const after = Object.fromEntries(runnerFiles.map((name) => [name, snapshot(paths[name])]));
   const seen = existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : undefined;
-  return { ...result, dump: seen, dir, out, after, paths, script, env };
+  return { ...result, dump: seen, dir, out, after, paths, script, env, given, xvfb, held };
 }
 
 function before(state) {
@@ -240,36 +321,38 @@ function before(state) {
 }
 
 function noLeak(result, allowed = []) {
-  const declared = new Set(allowed);
-  const others = Object.fromEntries(Object.entries(secrets).filter(([key]) => !declared.has(key)));
-  const forbidden = values(others);
-  const all = values(secrets);
+  const all = pieces(result.given);
+  const forbidden = pieces(result.given.filter((value) => !allowed.includes(value)));
   for (const value of all) {
-    assert.ok(!result.stdout.includes(value), 'a secret value in the step stdout');
-    assert.ok(!result.stderr.includes(value), 'a secret value in the step stderr');
+    assert.ok(!result.stdout.includes(value), 'a slot value in the step stdout');
+    assert.ok(!result.stderr.includes(value), 'a slot value in the step stderr');
   }
   for (const { path, text } of files(result.dir, result.out)) {
-    if (path === result.script) continue;
-    for (const value of all) assert.ok(!text.includes(value), `a secret value in ${path}`);
+    for (const value of all) assert.ok(!text.includes(value), `a slot value in ${path}`);
   }
   if (!result.dump) return;
   for (const [key, value] of Object.entries(result.dump.env)) {
-    assert.notEqual(key, carrier);
+    assert.ok(!key.startsWith('PIPELINE_TEST_SECRET_'), key);
     assert.notEqual(key, input);
     for (const bad of forbidden) assert.ok(!value.includes(bad), `an undeclared value in ${key}`);
   }
-  for (const { pid, environ } of result.dump.chain) {
-    assert.ok(!environ.includes(`${carrier}=`), `the secrets object in the environment of ${pid}`);
+  for (const { pid, environ } of result.dump.chain.slice(0, -1)) {
+    assert.doesNotMatch(
+      environ,
+      /(^|[\0 ])PIPELINE_TEST_SECRET_\d=/,
+      `a slot in the environment of ${pid}`
+    );
     assert.ok(!environ.includes(`${input}=`), `the names in the environment of ${pid}`);
     for (const bad of forbidden) assert.ok(!environ.includes(bad), `an undeclared value in ${pid}`);
   }
 }
 
+const known = [...Object.keys(values), 'LEFTHOOK', 'MISSING', 'EMPTY', 'SLICC_KERNEL_KEY'];
+
 function delivered(result, expected) {
   assert.ok(result.dump, `the test command did not run: ${result.stderr}`);
-  const keys = Object.keys(secrets);
   const got = Object.fromEntries(
-    Object.entries(result.dump.env).filter(([key]) => keys.includes(key))
+    Object.entries(result.dump.env).filter(([key]) => known.includes(key))
   );
   assert.deepEqual(got, expected);
 }
@@ -278,6 +361,7 @@ function refused(result) {
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.dump, undefined, 'the test command ran');
   assert.match(result.stderr, /::error title=Test secrets::/);
+  assert.equal(result.xvfb, undefined, 'the step went on after the error');
   noLeak(result);
 }
 
@@ -294,58 +378,43 @@ const context = (event, value, fork = false) => ({
   failed: false,
 });
 
-test('the test job has two Integration tests steps sharing one script, the second the only one with test-secrets', () => {
+const preludeOf = (run) => run.slice(0, run.indexOf('shard=node_modules/'));
+
+test('the test job has two Integration tests steps: the existing one unchanged, and one that alone takes the numbered slots', () => {
   assert.equal(integration.length, 2);
-  assert.ok(plain.lines.some((line) => /^ {8}run: &integration-tests \|$/.test(line)));
-  assert.ok(secret.lines.includes('        run: *integration-tests'));
-  assert.equal(secret.run, plain.run);
   assert.equal(testSteps.indexOf(secret), testSteps.indexOf(plain) + 1);
+  assert.deepEqual(plain.env, today);
+  assert.equal(createHash('sha256').update(plain.run).digest('hex'), todayScript);
+  assert.ok(!plain.lines.some((line) => /^ {8}shell:/.test(line)));
+  assert.equal(shellLine, '/bin/bash -p -e {0}');
   assert.deepEqual(secret.env, {
-    ...plain.env,
+    ...today,
     [input]: '${{ inputs.test-secrets }}',
-    [carrier]: '${{ toJSON(secrets) }}',
+    ...Object.fromEntries(slots.map((slot) => [slot, `\${{ secrets.${slot} }}`])),
   });
+  const prelude = preludeOf(secret.run);
+  const rest = secret.run.slice(prelude.length);
+  assert.equal(rest.split(exportBlock).length, 2);
+  assert.equal(rest.replace(exportBlock, ''), plain.run);
+  assert.ok(rest.indexOf(exportBlock) > rest.indexOf('nohup Xvfb'));
+  assert.ok(rest.endsWith(`${exportBlock}${command}`));
+  const declared = /\n {4}secrets:\n((?: {6}.*\n)+)/.exec(workflow)[1];
+  for (const slot of slots)
+    assert.match(declared, new RegExp(`\\n? {6}${slot}:\\n {8}required: false\\n`));
+  assert.doesNotMatch(workflow, /PIPELINE_TEST_SECRET_9/);
 });
 
-test('empty test-secrets: the step that runs has the environment and the script it has today', () => {
-  assert.deepEqual(plain.env, today);
-  const at = plain.run.indexOf('\nshard=node_modules/');
-  const prelude = plain.run.slice(0, at + 1);
-  const rest = plain.run.slice(at + 1);
-  assert.match(prelude, /^if \[ -n "\$\{SLICC_TEST_SECRETS_JSON\+x\}" \]; then\n/);
-  assert.match(prelude, /\nfi\n$/);
-  assert.equal(createHash('sha256').update(rest).digest('hex'), todayScript);
+test('an empty input changes no step: the existing step runs with the environment and the script it has today', () => {
   for (const event of ['pull_request', 'merge_group', 'push']) {
     assert.equal(evaluate(plain.if, context(event, '')), true, event);
     assert.equal(evaluate(secret.if, context(event, '')), false, event);
   }
-  const stripped = { ...plain, run: rest };
   for (const code of [0, 3]) {
-    const now = run({ step: plain, code });
-    const then = run({ step: stripped, code });
-    assert.equal(now.status, code, now.stderr);
-    assert.equal(now.status, then.status);
-    assert.equal(now.stdout + now.stderr, then.stdout + then.stderr);
-    const keys = (result) =>
-      Object.keys(result.dump.env)
-        .filter((key) => !['_', 'SHLVL', 'OLDPWD'].includes(key))
-        .sort();
-    assert.deepEqual(keys(now), keys(then));
-    for (const key of keys(now)) {
-      if (
-        [
-          'TEST',
-          'SLICC_TEST_JUNIT',
-          'SLICC_TEST_DOWNLOADS',
-          'NODE_OPTIONS',
-          'PWD',
-          'RUNNER_TEMP',
-        ].includes(key)
-      )
-        continue;
-      if (/^(GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY)$/.test(key)) continue;
-      assert.equal(now.dump.env[key], then.dump.env[key], key);
-    }
+    const result = run({ step: plain, code });
+    assert.equal(result.status, code, result.stderr);
+    assert.equal(result.dump.env.DISPLAY, ':99');
+    assert.ok(result.xvfb, 'the step started Xvfb');
+    delivered(result, {});
   }
 });
 
@@ -364,59 +433,43 @@ test('test-secrets reaches the tests only on a pull request from the repo itself
     assert.equal(evaluate(secret.if, ctx), expected, label);
     assert.equal(evaluate(plain.if, ctx), !expected, label);
   }
-  const queued = run({ step: plain });
-  assert.equal(queued.status, 0, queued.stderr);
-  delivered(queued, {});
-  noLeak(queued);
 });
 
-test('guard 1: an undeclared secret is absent from the Integration tests step environment', () => {
-  const result = run({ names: 'DECLARED' });
-  assert.equal(result.status, 0, result.stderr);
-  delivered(result, { DECLARED: secrets.DECLARED });
-  noLeak(result, ['DECLARED']);
-  const environ = result.dump.chain.map((entry) => entry.environ).join('\n');
-  for (const name of [...Object.keys(own), 'UNDECLARED', 'SECOND']) {
-    assert.ok(!environ.includes(`${name}=`), name);
-    assert.ok(!environ.includes(secrets[name]), name);
-  }
-});
-
-const allowedSecretRefs = new Set([
-  'AWS_BEARER_TOKEN_BEDROCK',
-  'SLICC_ISSUES_TOKEN',
-  'CLOUDFLARE_API_TOKEN',
-]);
-const carriers = [
-  ['deploy', 'Secrets as environment variables', 'deploy-secrets'],
-  ['release', 'Release secrets as environment variables', 'release-secrets'],
-  ['test', 'Integration tests', 'test-secrets'],
-];
-
-test('guard 1: a declared test secret is present in no other step of any job, statically', () => {
+test('secrets.PIPELINE_TEST_SECRET_n is read only in the env of the one Integration tests step, never at job or workflow level or in a step that writes GITHUB_ENV, GITHUB_OUTPUT or GITHUB_PATH', () => {
+  const refs = [...workflow.matchAll(/secrets\.PIPELINE_TEST_SECRET_\d+/g)];
+  assert.equal(refs.length, slots.length);
+  const head = workflow.slice(0, workflow.indexOf('\njobs:\n'));
+  assert.doesNotMatch(head, /secrets\.PIPELINE_TEST_SECRET_/);
+  assert.doesNotMatch(head.slice(head.indexOf('\npermissions:')), /PIPELINE_TEST_SECRET_/);
   assert.ok(jobs.length >= 10, jobs.join(','));
-  assert.equal(workflow.match(/toJSON\(secrets\)/g).length, carriers.length);
   let checked = 0;
   for (const name of jobs) {
     const body = job(name);
     const header = body.split(/\n {6}- /)[0];
-    assert.doesNotMatch(header, /\bsecrets\b|test-secrets|SLICC_TEST_SECRETS/, name);
+    assert.doesNotMatch(header, /PIPELINE_TEST_SECRET_|test-secrets|SLICC_TEST_SECRETS/, name);
+    assert.deepEqual(
+      Object.keys(jobEnv(name)).filter((key) => key.startsWith('PIPELINE_')),
+      [],
+      name
+    );
     for (const step of steps(name)) {
       checked += 1;
       const label = `${name} › ${step.name ?? step.id ?? step.uses ?? step.run?.slice(0, 30)}`;
-      const isSecret = name === 'test' && step.raw === secret.raw;
-      const isPlain = name === 'test' && step.raw === plain.raw;
-      const carries =
-        isSecret ||
-        carriers.some(
-          ([where, title]) => where !== 'test' && where === name && step.name === title
+      if (name === 'test' && step.raw === secret.raw) {
+        const envLines = secret.lines.filter((line) =>
+          /PIPELINE_TEST_SECRET_\d+: \$\{\{/.test(line)
         );
-      if (!carries) assert.doesNotMatch(step.raw, /toJSON\(secrets\)|\bsecrets\s*\[/, label);
-      for (const match of step.raw.matchAll(/\bsecrets\.([A-Za-z_]\w*)/g))
-        assert.ok(allowedSecretRefs.has(match[1]), `${label} reads secrets.${match[1]}`);
-      if (isSecret) continue;
-      assert.doesNotMatch(step.raw, /inputs\.test-secrets\s*!=|SLICC_TEST_SECRETS(_JSON)?:/, label);
-      if (isPlain) {
+        assert.equal(envLines.length, slots.length);
+        for (const line of envLines) assert.match(line, /^ {10}PIPELINE_TEST_SECRET_\d+: /);
+        assert.equal((step.raw.match(/secrets\./g) ?? []).length, slots.length);
+        assert.doesNotMatch(
+          step.raw,
+          /toJSON\(secrets\)|GITHUB_ENV|GITHUB_OUTPUT|GITHUB_PATH|GITHUB_STEP_SUMMARY/
+        );
+        continue;
+      }
+      assert.doesNotMatch(step.raw, /PIPELINE_TEST_SECRET_/, label);
+      if (name === 'test' && step.raw === plain.raw) {
         assert.match(step.if, /inputs\.test-secrets == ''/);
         continue;
       }
@@ -424,116 +477,501 @@ test('guard 1: a declared test secret is present in no other step of any job, st
     }
   }
   assert.ok(checked > 60, String(checked));
-  for (const name of [
-    'lint',
-    'deploy',
-    'reviewer',
-    'context',
-    'post',
-    'review',
-    'release',
-    'windows',
-  ])
-    assert.doesNotMatch(job(name), /test-secrets|SLICC_TEST_SECRETS/, name);
-  assert.match(job('reviewer'), /STAGING_URL: \$\{\{ needs\.deploy\.outputs\.url \}\}/);
+  assert.doesNotMatch(job('test'), /toJSON\(secrets\)/);
+  assert.equal(workflow.match(/toJSON\(secrets\)/g).length, 2);
 });
 
-function heredoc(jobName, title) {
-  const step = steps(jobName).find((each) => each.name === title);
-  assert.ok(step, title);
-  return { step, script: /<<'EOF'\n([\s\S]*?)\nEOF/.exec(step.run)[1] };
-}
+test('the prelude runs no external command: no substitution, pipe, redirection into a file or here-document', () => {
+  const prelude = preludeOf(secret.run);
+  assert.doesNotMatch(prelude, /\$\((?!\()|`|<\(|>\(|<<|\|\s*[a-z]|>\s*[^&\s]/);
+  const words = new Set();
+  for (const line of prelude.split('\n')) {
+    const first = /^\s*(?:(?:if !|if|elif|for|while|until|then|do)\s+)?([^\s=(]+)/.exec(line)?.[1];
+    if (first && !/^[a-z_]+(\[|\+?=)/.test(line.trim())) words.add(first);
+  }
+  const builtins = new Set([
+    '[',
+    '[[',
+    'set',
+    'for',
+    'done',
+    'fi',
+    'echo',
+    'exit',
+    'unset',
+    'continue',
+    'IFS',
+    'else',
+  ]);
+  for (const word of words) assert.ok(builtins.has(word) || /^slicc_/.test(word), word);
+});
 
-test('guard 1: a declared test secret is present in no other step of any job, by running the steps that read the secrets object', () => {
-  for (const [jobName, title, key] of carriers.slice(0, 2)) {
-    const { step, script } = heredoc(jobName, title);
-    const variable = Object.keys(step.env).find((name) => name !== 'SECRETS');
-    assert.equal(step.env[variable], `\${{ inputs.${key} }}`);
-    assert.equal(step.if, `inputs.${key} != ''`);
-    for (const list of ['', 'SECOND', 'UNDECLARED MISSING']) {
-      const result = spawnSync(process.execPath, ['--input-type=module'], {
-        input: script,
-        encoding: 'utf8',
-        env: { PATH: process.env.PATH, SECRETS: JSON.stringify(secrets), [variable]: list },
-      });
-      assert.equal(result.status, 0, result.stderr);
-      assert.ok(!result.stdout.includes(secrets.DECLARED), `${title} ${list}`);
-      assert.ok(!result.stderr.includes(secrets.DECLARED), `${title} ${list}`);
+test('the declared values reach the test command intact, under their names, with nothing undeclared', () => {
+  const rows = [
+    ['DECLARED', [values.DECLARED], { DECLARED: values.DECLARED }],
+    ['declared', [values.DECLARED], { DECLARED: values.DECLARED }],
+    [
+      'DECLARED SECOND',
+      [values.DECLARED, values.SECOND],
+      { DECLARED: values.DECLARED, SECOND: values.SECOND },
+    ],
+    [
+      '  DECLARED\n\tSECOND\r\n',
+      [values.DECLARED, values.SECOND],
+      { DECLARED: values.DECLARED, SECOND: values.SECOND },
+    ],
+    [
+      'DECLARED    second',
+      [values.DECLARED, values.SECOND],
+      { DECLARED: values.DECLARED, SECOND: values.SECOND },
+    ],
+    [
+      'MULTI EQUALS SPACED HEREDOC',
+      [values.MULTI, values.EQUALS, values.SPACED, values.HEREDOC],
+      {
+        MULTI: values.MULTI,
+        EQUALS: values.EQUALS,
+        SPACED: values.SPACED,
+        HEREDOC: values.HEREDOC,
+      },
+    ],
+    [long, [values[long]], { [long]: values[long] }],
+    [
+      'A1 A2 A3 A4 A5 A6 A7 DECLARED',
+      ['1', '2', '3', '4', '5', '6', '7', values.DECLARED],
+      { DECLARED: values.DECLARED },
+    ],
+  ];
+  for (const [names, given, expected] of rows) {
+    const result = run({ names, slots: given });
+    assert.equal(result.status, 0, `${JSON.stringify(names)} ${result.stderr}`);
+    delivered(result, expected);
+    noLeak(result, given);
+    assert.doesNotMatch(result.stderr, /::(error|warning)/);
+  }
+  const eight = run({
+    names: 'A1 A2 A3 A4 A5 A6 A7 A8',
+    slots: ['1', '2', '3', '4', '5', '6', '7', '8'],
+  });
+  assert.equal(eight.status, 0, eight.stderr);
+  for (let at = 1; at <= 8; at += 1) assert.equal(eight.dump.env[`A${at}`], String(at));
+});
+
+test('the test command sees the variables the existing step gives it plus the declared names, and no slot or name list', () => {
+  const base = run({ step: plain });
+  const result = run({ names: 'DECLARED SECOND', slots: [values.DECLARED, values.SECOND] });
+  assert.equal(result.status, 0, result.stderr);
+  const keys = (env) =>
+    Object.keys(env)
+      .filter((key) => !['_', 'TEST', 'OLDPWD'].includes(key))
+      .sort();
+  assert.deepEqual(keys(result.dump.env), [...keys(base.dump.env), 'DECLARED', 'SECOND'].sort());
+  for (const key of keys(base.dump.env)) {
+    if (
+      /^(RUNNER_TEMP|PWD|PATH|SLICC_TEST_JUNIT|SLICC_TEST_DOWNLOADS|NODE_OPTIONS|GITHUB_\w+)$/.test(
+        key
+      )
+    )
+      continue;
+    assert.equal(result.dump.env[key], base.dump.env[key], key);
+  }
+  noLeak(result, result.given);
+});
+
+test('after the step no process but the test command held a declared value: Xvfb starts before the values are exported', () => {
+  const result = run({
+    names: 'DECLARED SECOND',
+    slots: [values.DECLARED, values.SECOND],
+    holders: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.xvfb, 'the step started Xvfb');
+  assert.equal(result.dump.env.DISPLAY, ':99');
+  assert.deepEqual(result.held, []);
+  delivered(result, { DECLARED: values.DECLARED, SECOND: values.SECOND });
+});
+
+function canaries(dir, declared) {
+  const fake = fakes(dir);
+  const bin = join(dir, 'canary-bin');
+  mkdirSync(bin);
+  const log = join(dir, 'canary.log');
+  writeFileSync(log, '');
+  const slotTest = slots.map((slot) => `\${${slot}+x}`).join('');
+  const declaredTest = declared.map((name) => `\${${name}+x}`).join('');
+  const record = (label, isCommand) =>
+    `s=0; d=0; c=0; [ -z "${slotTest}" ] || s=1; [ -z "${declaredTest}" ] || d=1; ${isCommand} && c=1; printf '%s %s %s %s\\n' ${quote(label)} "$s" "$d" "$c" >> ${quote(log)}`;
+  const seen = new Set();
+  const path = `${fake.bin}:${process.env.PATH}`;
+  for (const folder of path.split(':')) {
+    let names;
+    try {
+      names = readdirSync(folder);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (seen.has(name) || !/^[\w.[+-]+$/.test(name)) continue;
+      const real = join(folder, name);
+      try {
+        if (!statSync(real).isFile()) continue;
+        accessSync(real, constants.X_OK);
+      } catch {
+        continue;
+      }
+      seen.add(name);
+      writeFileSync(
+        join(bin, name),
+        `#!/bin/bash -p\n${record(`exe:${name}`, '[ "$1 $2 $3" = "-eo pipefail -c" ] && [ "$4" = "$TEST" ]')}\nexec ${quote(real)} "$@"\n`,
+        { mode: 0o755 }
+      );
     }
   }
-  const withSecrets = run({ names: 'DECLARED' });
-  assert.equal(withSecrets.status, 0, withSecrets.stderr);
-  for (const name of runnerFiles)
-    assert.deepEqual(withSecrets.after[name], before({ kind: 'file', bytes: '' }), name);
-  const without = run({ step: plain });
-  delivered(without, {});
-  noLeak(without);
-});
-
-test('guard 2: the whole secrets object is unset before the test command runs, in its environment and every ancestor', () => {
-  const result = run({ names: 'DECLARED SECOND' });
-  assert.equal(result.status, 0, result.stderr);
-  delivered(result, { DECLARED: secrets.DECLARED, SECOND: secrets.SECOND });
-  noLeak(result, ['DECLARED', 'SECOND']);
-  assert.ok(result.dump.chain.length >= 3, JSON.stringify(result.dump.chain.map((e) => e.pid)));
-  assert.ok(!(carrier in result.dump.env));
-  assert.ok(!(input in result.dump.env));
-  const stepShell = result.dump.chain.at(-1).environ;
-  assert.ok(stepShell.includes(secrets.DECLARED), 'the step shell keeps the declared secret');
-  assert.ok(!stepShell.includes(own.AWS_BEARER_TOKEN_BEDROCK));
-});
-
-test('guard 2: the ancestor check sees a variable a shell unset without starting again', () => {
-  const out = join(scratch(), 'dump.json');
-  const result = spawnSync('bash', ['-c', `unset ${carrier}; ${dump(out)}`], {
-    env: { PATH: process.env.PATH, [carrier]: JSON.stringify(secrets) },
-    encoding: 'utf8',
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const seen = JSON.parse(readFileSync(out, 'utf8'));
-  assert.ok(!(carrier in seen.env));
-  assert.ok(seen.chain.some((entry) => entry.environ.includes(`${carrier}=`)));
-});
-
-test('guard 2: the flaky rerun runs the tests with the declared secrets and without the secrets object', () => {
-  const result = run({ names: 'DECLARED', flaky: true });
-  assert.equal(result.status, 0, result.stderr);
-  delivered(result, { DECLARED: secrets.DECLARED });
-  noLeak(result, ['DECLARED']);
-  for (const code of [4]) {
-    const a = run({ step: plain, flaky: true, code });
-    const b = run({ names: 'DECLARED', flaky: true, code });
-    assert.equal(b.status, a.status, b.stderr);
-    assert.notEqual(b.status, 0);
-    noLeak(b, ['DECLARED']);
+  const bashEnv = join(dir, 'bash-env.sh');
+  writeFileSync(bashEnv, `${record('bash-env', '[ "${BASH_EXECUTION_STRING-}" = "$TEST" ]')}\n`);
+  const functions = {};
+  for (const name of ['unset', 'export', 'echo', 'set']) {
+    functions[`BASH_FUNC_${name}%%`] =
+      `() { ${record(`function:${name}`, '[ "${BASH_EXECUTION_STRING-}" = "$TEST" ]').replace('printf', 'builtin printf')}; builtin ${name} "$@"; }`;
   }
-});
+  const modules = join(dir, 'node-path');
+  mkdirSync(modules);
+  for (const name of ['fs', 'path', 'child_process', 'os', 'util'])
+    writeFileSync(
+      join(modules, `${name}.js`),
+      `require('node:fs').appendFileSync(${JSON.stringify(log)}, 'node-path:${name} 1 1 0\\n');\n`
+    );
+  return {
+    bin,
+    fake,
+    count: seen.size,
+    env: { BASH_ENV: bashEnv, ENV: bashEnv, NODE_PATH: modules, ...functions },
+    records: () =>
+      readFileSync(log, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => {
+          const [label, slot, declaredHere, isCommand] = line.split(' ');
+          return {
+            label,
+            slot: slot === '1',
+            declared: declaredHere === '1',
+            command: isCommand === '1',
+          };
+        }),
+  };
+}
 
-test('guard 3: the step writes nothing to GITHUB_OUTPUT, GITHUB_ENV or the step summary, and has no env dump or xtrace', () => {
-  for (const text of [secret.run, secret.raw]) {
-    assert.doesNotMatch(text, /GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|GITHUB_PATH/);
-    assert.doesNotMatch(
-      text,
-      /\bset\s+-[a-wyz]*x|set\s+-o\s+xtrace|xtrace|\bprintenv\b|export\s+-p|declare\s+-[a-z]*p|typeset|\/proc\//
-    );
-    assert.doesNotMatch(text, /(^|[;&|(]\s*|\n\s*)(env|set)\s*($|[|>;)])/m);
-    assert.doesNotMatch(
-      text,
-      /console\.\w+\(process\.env|process\.env\s*\)|JSON\.stringify\(process\.env/
-    );
-  }
-  assert.doesNotMatch(secret.run, /2>\s*\/dev\/null\s*$|exec\s+2>/m);
-  const contents = 'EARLY=1\nlater<<D\nvalue\nD\n';
+test('canaries: BASH_ENV, exported functions named like the prelude builtins, a canary for every command name on PATH and NODE_PATH never run with a slot in the environment', () => {
+  const declared = ['DECLARED', 'HEREDOC'];
+  const dir = scratch();
+  const fixture = canaries(dir, declared);
+  assert.ok(fixture.count > 50, String(fixture.count));
+  assert.ok(existsSync(join(fixture.bin, 'node')) && existsSync(join(fixture.bin, 'bash')));
   const result = run({
-    names: 'DECLARED MULTI',
-    state: { kind: 'file', bytes: contents },
-    prefix: 'echo "::add-mask::masked-value" >&2; ',
+    names: 'DECLARED HEREDOC',
+    slots: [values.DECLARED, values.HEREDOC],
+    prefixPath: fixture.bin,
+    env: fixture.env,
+    pidfile: fixture.fake.pidfile,
+  });
+  assert.ok(result.xvfb, 'the step started Xvfb through its canary');
+  assert.equal(result.status, 0, result.stderr);
+  delivered(result, { DECLARED: values.DECLARED, HEREDOC: values.HEREDOC });
+  noLeak(result, result.given);
+  const records = fixture.records();
+  assert.ok(
+    records.some((entry) => entry.label === 'exe:node'),
+    'the step ran node through PATH'
+  );
+  assert.ok(
+    records.some((entry) => entry.label === 'exe:bash' && entry.command),
+    'the command ran'
+  );
+  for (const entry of records) {
+    assert.equal(entry.slot, false, `${entry.label} ran with a slot in its environment`);
+    if (entry.declared)
+      assert.ok(entry.command, `${entry.label} held a declared value before the command`);
+    if (!entry.label.startsWith('exe:')) assert.ok(entry.command, `${entry.label} ran in the step`);
+  }
+  assert.ok(!records.some((entry) => entry.label.startsWith('node-path:')));
+  assert.ok(!records.some((entry) => entry.label.startsWith('function:')));
+});
+
+test('a name with no value is unset in the test command even when the environment already defines it, with a warning naming only its position and slot', () => {
+  const rows = [
+    ['DECLARED MISSING', [values.DECLARED, ''], { DECLARED: values.DECLARED }, [2]],
+    ['MISSING DECLARED', ['', values.DECLARED], { DECLARED: values.DECLARED }, [1]],
+    ['LEFTHOOK', [''], {}, [1]],
+    ['DECLARED LEFTHOOK', [values.DECLARED], { DECLARED: values.DECLARED }, [2]],
+    ['EMPTY', [], {}, [1]],
+  ];
+  for (const [names, given, expected, entries] of rows) {
+    const ambient = ['LEFTHOOK', 'MISSING', 'EMPTY'].filter((name) =>
+      names.split(' ').includes(name)
+    );
+    const env = Object.fromEntries(
+      ambient.map((name) => [name, name === 'LEFTHOOK' ? '0' : 'ambient'])
+    );
+    const result = run({ names, slots: given, env });
+    assert.equal(result.status, 0, `${names} ${result.stderr}`);
+    delivered(result, expected);
+    const warnings = result.stderr.split('\n').filter((line) => line.startsWith('::warning'));
+    assert.deepEqual(
+      warnings,
+      entries.map(
+        (entry) =>
+          `::warning title=Test secrets::entry ${entry} of test-secrets has no value in PIPELINE_TEST_SECRET_${entry}, so the tests run without it`
+      ),
+      names
+    );
+    for (const name of ['MISSING', 'LEFTHOOK', 'EMPTY'])
+      assert.ok(!result.stderr.includes(name) && !result.stdout.includes(name), `${names} ${name}`);
+    noLeak(result, given);
+  }
+  const plainRun = run({ step: plain, env: { LEFTHOOK: '0' } });
+  assert.equal(plainRun.dump.env.LEFTHOOK, '0');
+});
+
+test('a slot with a value but no entry fails the step before the tests', () => {
+  const result = run({
+    names: 'DECLARED',
+    slots: [values.DECLARED, values.SECOND, '', values.THIRD],
+  });
+  refused(result);
+  assert.match(
+    result.stderr,
+    /::error title=Test secrets::PIPELINE_TEST_SECRET_2 has a value, but test-secrets has no entry 2/
+  );
+  assert.match(
+    result.stderr,
+    /PIPELINE_TEST_SECRET_4 has a value, but test-secrets has no entry 4/
+  );
+  assert.doesNotMatch(result.stderr, /PIPELINE_TEST_SECRET_3/);
+});
+
+test('more names than the 8 slots, however many, fail the step before the tests without printing them', () => {
+  for (const count of [9, 5000]) {
+    const names = Array.from({ length: count }, (_, at) => `NAME_${at}_X`).join(' ');
+    const result = run({ names });
+    refused(result);
+    assert.match(
+      result.stderr,
+      new RegExp(
+        `::error title=Test secrets::test-secrets names ${count} secrets, more than its 8 slots, PIPELINE_TEST_SECRET_1 to PIPELINE_TEST_SECRET_8`
+      )
+    );
+    assert.doesNotMatch(result.stderr + result.stdout, /NAME_\d/);
+  }
+});
+
+test('a duplicate, in any case, fails the step with the positions only', () => {
+  for (const [names, line] of [
+    ['DECLARED declared', 'entry 2 of test-secrets repeats entry 1'],
+    ['DECLARED SECOND Declared', 'entry 3 of test-secrets repeats entry 1'],
+    ['SECOND DECLARED SECOND', 'entry 3 of test-secrets repeats entry 1'],
+  ]) {
+    const result = run({ names, slots: [values.DECLARED, values.SECOND, values.THIRD] });
+    refused(result);
+    assert.match(
+      result.stderr,
+      new RegExp(`::error title=Test secrets::${line}, and each entry takes its own slot`)
+    );
+    assert.doesNotMatch(result.stderr + result.stdout, /DECLARED|declared|SECOND/i);
+  }
+});
+
+test('the excluded names are those of deploy-secrets, and each is refused, in any case, naming the pipeline secret', () => {
+  const deployOwn = /const own = new Set\(\[([^\]]*)\]\);/.exec(job('deploy'))[1];
+  const excluded = [...deployOwn.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+  assert.deepEqual(excluded, [
+    'github_token',
+    'AWS_BEARER_TOKEN_BEDROCK',
+    'SLICC_ISSUES_TOKEN',
+    'CLOUDFLARE_API_TOKEN',
+  ]);
+  const own = /slicc_own=" ([^"]*) "/.exec(secret.run)[1].split(' ');
+  assert.deepEqual(
+    own,
+    excluded.map((name) => name.toUpperCase())
+  );
+  for (const name of excluded) {
+    for (const spelled of [name, name.toLowerCase(), name.toUpperCase()]) {
+      const result = run({ names: `DECLARED ${spelled}`, slots: [values.DECLARED, values.SECOND] });
+      refused(result);
+      assert.match(
+        result.stderr,
+        new RegExp(
+          `::error title=Test secrets::${name.toUpperCase()} is one of the pipeline's own secrets`
+        )
+      );
+    }
+  }
+});
+
+test('names the step, the shell or the runner use are refused, printed only when they are an exact member of the fixed list', () => {
+  const reserved = /slicc_reserved=" ([^"]*) "/.exec(secret.run)[1].split(' ');
+  for (const name of [
+    ...Object.keys(today),
+    'PATH',
+    'HOME',
+    'ENV',
+    'SHELLOPTS',
+    'BASHOPTS',
+    'BASHPID',
+    'BASH_ENV',
+    'UID',
+    'EUID',
+    'PPID',
+    'NODE_OPTIONS',
+    'NODE_PATH',
+    'DISPLAY',
+    'SLICC_ARTIFACTS',
+    'SLICC_REVIEW_SIDE',
+    'IFS',
+    'PWD',
+    'SHLVL',
+    '_',
+  ])
+    assert.ok(reserved.includes(name), name);
+  for (const name of reserved) {
+    const result = run({ names: name.toLowerCase(), slots: [mark('reserved')] });
+    refused(result);
+    assert.match(
+      result.stderr,
+      new RegExp(
+        `::error title=Test secrets::${name} is a name the step, the shell or the runner uses`
+      ),
+      name
+    );
+  }
+  const prefixed = [
+    'GITHUB_X_KEY',
+    'RUNNER_TEMP',
+    'ACTIONS_X_KEY',
+    'SLICC_TEST_X_KEY',
+    'SLICC_PIPELINE_X_KEY',
+    'PIPELINE_TEST_SECRET_1',
+    'BASH_FUNC_X',
+    'BASHX_KEY',
+    'LD_PRELOAD',
+    'DYLD_X_KEY',
+  ];
+  for (const name of prefixed) {
+    const result = run({ names: `DECLARED ${name}`, slots: [values.DECLARED, mark('prefixed')] });
+    refused(result);
+    assert.match(
+      result.stderr,
+      /::error title=Test secrets::entry 2 of test-secrets starts with a prefix the step, the shell or the runner uses/,
+      name
+    );
+    assert.ok(!(result.stderr + result.stdout).includes(name), name);
+  }
+});
+
+test('every SLICC_ name the pipeline sets or exports is refused, and one it does not use is delivered', () => {
+  const used = [...new Set(workflow.match(/SLICC_[A-Z_]+/g))].filter(
+    (name) => name !== 'SLICC_EOF'
+  );
+  used.push('SLICC_TEST_RETRY', 'SLICC_TEST_TIMES', 'SLICC_PIPELINE_X');
+  assert.ok(used.includes('SLICC_REVIEW_CDP') && used.includes('SLICC_ARTIFACTS'));
+  for (const name of used) {
+    const result = run({ names: name, slots: [mark('used')] });
+    refused(result);
+    const named = result.stderr.includes(`::error title=Test secrets::${name} is `);
+    if (!named) {
+      assert.match(result.stderr, /entry 1 of test-secrets starts with a prefix/, name);
+      assert.ok(!(result.stderr + result.stdout).includes(name), name);
+    }
+  }
+  const value = mark('caller');
+  const result = run({ names: 'DECLARED SLICC_KERNEL_KEY', slots: [values.DECLARED, value] });
+  assert.equal(result.status, 0, result.stderr);
+  delivered(result, { DECLARED: values.DECLARED, SLICC_KERNEL_KEY: value });
+  assert.doesNotMatch(result.stderr, /::(error|warning)/);
+});
+
+test('malformed names and an input of only whitespace are refused with the position only', () => {
+  const rows = [
+    'DECLARED,SECOND',
+    'DECLARED;SECOND',
+    'DE-CLARED',
+    'DE.CLARED',
+    'DE$CLARED',
+    '$(DECLARED)',
+    '"DECLARED"',
+    '1DECLARED',
+    'DÉCLARED',
+    'DECLARED=x',
+    '*',
+    `L${'A'.repeat(100)}`,
+    'leaked-looking-value-0123456789',
+    'DECLARED\u00a0SECOND',
+  ];
+  for (const token of rows) {
+    const result = run({ names: `DECLARED ${token}`, slots: [values.DECLARED, values.SECOND] });
+    refused(result);
+    assert.match(
+      result.stderr,
+      /::error title=Test secrets::entry 2 of test-secrets is not a secret name/,
+      token
+    );
+    assert.ok(!result.stderr.includes(token), token);
+  }
+  for (const names of [' ', '\n', '\t \n']) {
+    const result = run({ names });
+    refused(result);
+    assert.match(result.stderr, /test-secrets is set but names no secret/);
+  }
+});
+
+test('the step shell ignores BASH_ENV and imported functions, and both paths stop at the first failing line, as bash -e does', () => {
+  const dir = scratch();
+  const log = join(dir, 'ran');
+  const hook = join(dir, 'hook.sh');
+  writeFileSync(hook, `printf '%s\\n' "$0" >> ${quote(log)}\n`);
+  const result = run({
+    env: { BASH_ENV: hook, 'BASH_FUNC_unset%%': `() { printf 'fn\\n' >> ${quote(log)}; }` },
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /::add-mask::masked-value/);
-  for (const name of runnerFiles)
-    assert.deepEqual(result.after[name], before({ kind: 'file', bytes: contents }), name);
-  noLeak(result, ['DECLARED', 'MULTI']);
+  const ran = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+  assert.ok(!ran.includes(result.script), ran.join(','));
+  assert.ok(!ran.includes('fn'));
+  delivered(result, { DECLARED: values.DECLARED });
+  for (const options of [
+    { noShard: true },
+    { junitFile: true },
+    { flaky: false, env: { FLAKY_RETRY: '1' } },
+  ]) {
+    const a = run({ step: plain, ...options });
+    const b = run(options);
+    assert.notEqual(a.status, 0, JSON.stringify(options));
+    assert.equal(b.status, a.status, JSON.stringify(options));
+    assert.equal(b.dump, undefined);
+    noLeak(b);
+  }
+});
+
+test('the flaky rerun runs the tests with the declared values and without a slot', () => {
+  const result = run({ flaky: true });
+  assert.equal(result.status, 0, result.stderr);
+  delivered(result, { DECLARED: values.DECLARED });
+  noLeak(result, result.given);
+  const a = run({ step: plain, flaky: true, code: 4 });
+  const b = run({ flaky: true, code: 4 });
+  assert.equal(b.status, a.status, b.stderr);
+  assert.notEqual(b.status, 0);
+  noLeak(b, b.given);
+});
+
+test('the exit status of the test command is kept, a signal included, as without test-secrets', () => {
+  for (const line of ['exit 0', 'exit 1', 'exit 7', 'exit 255', 'kill -TERM $$']) {
+    const a = run({ step: plain, test: line });
+    const b = run({ test: line });
+    assert.equal(b.status, a.status, line);
+    assert.equal(b.signal, a.signal, line);
+    noLeak(b, b.given);
+  }
 });
 
 const states = [
@@ -547,9 +985,17 @@ const states = [
   ['a directory', { kind: 'directory' }],
   ['read-only, so a write fails', { kind: 'file', bytes: 'EARLY=1\n', mode: 0o400 }],
   ['write-only, so a read fails', { kind: 'file', bytes: 'EARLY=1\n', mode: 0o200 }],
+  ['unreadable and unwritable', { kind: 'file', bytes: 'EARLY=1\n', mode: 0o000 }],
 ];
 
-test('every state of GITHUB_ENV, GITHUB_OUTPUT and the step summary leaves them as they were, keeps the exit status and delivers only the declared secrets', (t) => {
+test('the step reads and writes none of GITHUB_ENV, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY and GITHUB_PATH: every state is left as it was, with the exit status kept', (t) => {
+  for (const text of [secret.run, secret.raw]) {
+    assert.doesNotMatch(text, /GITHUB_ENV|GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|GITHUB_PATH/);
+    assert.doesNotMatch(
+      text,
+      /\bset\s+-[a-wyz]*x|set\s+-o\s+xtrace|xtrace|\bprintenv\b|export\s+-p|declare\s+-[a-z]*p|typeset/
+    );
+  }
   for (const [name, state] of states) {
     if (root0 && state.mode !== undefined) {
       t.diagnostic(`${name} skipped as root`);
@@ -557,312 +1003,20 @@ test('every state of GITHUB_ENV, GITHUB_OUTPUT and the step summary leaves them 
     }
     for (const code of [0, 6]) {
       const label = `${name} ${code}`;
-      const result = run({ names: 'DECLARED', state, code });
+      const result = run({ state, code, prefix: 'echo "::add-mask::masked-value" >&2; ' });
       assert.equal(result.status, code, `${label} ${result.stderr}`);
+      assert.match(result.stderr, /::add-mask::masked-value/);
       for (const file of runnerFiles)
         assert.deepEqual(result.after[file], before(state), `${label} ${file}`);
-      delivered(result, { DECLARED: secrets.DECLARED });
-      noLeak(result, ['DECLARED']);
-      const plainRun = run({ step: plain, state, code });
-      assert.equal(plainRun.status, code, label);
+      delivered(result, { DECLARED: values.DECLARED });
+      noLeak(result, result.given);
+      assert.equal(run({ step: plain, state, code }).status, code, label);
     }
   }
-});
-
-test('the exit status of the test command is kept, a signal included, as without test-secrets', () => {
-  for (const command of ['exit 0', 'exit 1', 'exit 7', 'exit 255', 'kill -TERM $$']) {
-    const a = run({ step: plain, test: command });
-    const b = run({ test: command });
-    assert.equal(b.status, a.status, command);
-    assert.equal(b.signal, a.signal, command);
-    noLeak(b, ['DECLARED']);
-  }
-});
-
-test('a step that fails before the tests fails the same with test-secrets, with no secret anywhere', () => {
-  for (const options of [
-    { noShard: true },
-    { junitFile: true },
-    { flaky: false, env: { FLAKY_RETRY: '1' } },
-  ]) {
-    const a = run({ step: plain, ...options });
-    const b = run({ names: 'DECLARED', ...options });
-    assert.notEqual(a.status, 0, JSON.stringify(options));
-    assert.equal(b.status, a.status, JSON.stringify(options));
-    assert.equal(b.dump, undefined);
-    noLeak(b, ['DECLARED']);
-  }
-});
-
-test('the step fails closed when it cannot start again without the secrets object', () => {
-  const inline = run({ inline: true });
-  refused(inline);
-  assert.match(inline.stderr, /not a file/);
-});
-
-function fakeNode(body) {
-  const bin = join(scratch(), 'bin');
-  mkdirSync(bin);
-  writeFileSync(join(bin, 'node'), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
-  return `${bin}:${process.env.PATH}`;
-}
-
-test('the step fails closed when the helper is missing, fails, is killed or writes a partial or extra record', () => {
-  const empty = join(scratch(), 'empty');
-  mkdirSync(empty);
-  const shapes = [
-    ['no node', `${empty}:/usr/bin:/bin`],
-    ['a failing helper', fakeNode('exit 3')],
-    ['a helper that prints nothing', fakeNode('exit 0')],
-    [
-      'a partial record',
-      fakeNode(`printf 'DECLARED=%s' "${secrets.DECLARED.slice(0, 9)}"; exit 0`),
-    ],
-    ['records without the end mark', fakeNode(`printf 'DECLARED=x\\0'; exit 0`)],
-    ['a record after the end mark', fakeNode(`printf 'DECLARED=x\\0ok\\0OTHER=y\\0'; exit 0`)],
-    ['an end mark and a failure', fakeNode(`printf 'DECLARED=x\\0ok\\0'; exit 2`)],
-    ['a killed helper', fakeNode(`printf 'DECLARED=x\\0'; kill -KILL $$`)],
-  ];
-  const which = spawnSync('bash', ['-c', 'command -v node'], {
-    env: { PATH: shapes[0][1] },
-    encoding: 'utf8',
-  });
-  if (which.stdout.trim()) shapes.shift();
-  for (const [name, path] of shapes) {
-    const result = run({ path, names: 'DECLARED' });
-    assert.equal(result.status, 1, `${name} ${result.stderr}`);
-    assert.equal(result.dump, undefined, name);
-    assert.match(result.stderr, /::error title=Test secrets::/, name);
-    noLeak(result);
-  }
-});
-
-test('one name, many names, duplicates, any case and any whitespace between names', () => {
-  const rows = [
-    ['DECLARED', { DECLARED: secrets.DECLARED }],
-    ['declared', { DECLARED: secrets.DECLARED }],
-    ['Declared DECLARED declared', { DECLARED: secrets.DECLARED }],
-    ['DECLARED SECOND', { DECLARED: secrets.DECLARED, SECOND: secrets.SECOND }],
-    ['  DECLARED\n\tSECOND\r\n', { DECLARED: secrets.DECLARED, SECOND: secrets.SECOND }],
-    ['DECLARED    SECOND', { DECLARED: secrets.DECLARED, SECOND: secrets.SECOND }],
-    [
-      'MULTI EQUALS SPACED',
-      { MULTI: secrets.MULTI, EQUALS: secrets.EQUALS, SPACED: secrets.SPACED },
-    ],
-    [long, { [long]: secrets[long] }],
-  ];
-  for (const [names, expected] of rows) {
-    const result = run({ names });
-    assert.equal(result.status, 0, `${JSON.stringify(names)} ${result.stderr}`);
-    delivered(result, expected);
-    noLeak(result, Object.keys(expected));
-  }
-});
-
-test('a name with no secret behind it is left unset and an empty secret is set empty, as deploy-secrets does', () => {
-  const result = run({ names: 'DECLARED MISSING EMPTY' });
-  assert.equal(result.status, 0, result.stderr);
-  delivered(result, { DECLARED: secrets.DECLARED, EMPTY: '' });
-  assert.ok(!('MISSING' in result.dump.env));
-  noLeak(result, ['DECLARED', 'EMPTY']);
-  const { script } = heredoc('deploy', 'Secrets as environment variables');
-  const deployed = spawnSync(process.execPath, ['--input-type=module'], {
-    input: script,
-    encoding: 'utf8',
-    env: {
-      PATH: process.env.PATH,
-      SECRETS: JSON.stringify(secrets),
-      DEPLOY_SECRETS: 'MISSING EMPTY',
-    },
-  });
-  assert.equal(deployed.status, 0, deployed.stderr);
-  assert.equal(deployed.stdout, 'EMPTY<<SLICC_EOF\n\nSLICC_EOF\n');
-  const only = run({ names: 'MISSING' });
-  assert.equal(only.status, 0, only.stderr);
-  delivered(only, {});
-});
-
-test('a name with no secret behind it gets one warning naming its position, never the name', () => {
-  const looksLikeValue = 'leaked_looking_value_0123456789';
-  const rows = [
-    ['DECLARED MISSING EMPTY', ['entry 2']],
-    ['MISSING missing DECLARED', ['entry 1']],
-    [`DECLARED ${looksLikeValue} MISSING`, ['entry 2', 'entry 3']],
-    ['DECLARED EMPTY', []],
-  ];
-  for (const [names, entries] of rows) {
-    const result = run({ names });
-    assert.equal(result.status, 0, `${names} ${result.stderr}`);
-    const warnings = result.stderr.split('\n').filter((line) => line.startsWith('::warning'));
-    assert.deepEqual(
-      warnings,
-      entries.map(
-        (entry) =>
-          `::warning title=Test secrets::${entry} of test-secrets has no secret, so the tests run without it`
-      ),
-      names
-    );
-    for (const name of ['MISSING', 'missing', looksLikeValue])
-      assert.ok(!result.stdout.includes(name) && !result.stderr.includes(name), `${names} ${name}`);
-    assert.ok(result.dump, names);
-    noLeak(result, ['DECLARED', 'EMPTY']);
-  }
-});
-
-test('a caller secret whose name starts with SLICC_ but that the pipeline does not use is accepted and delivered', () => {
-  const name = 'SLICC_KERNEL_STAGING_KEY_SECRET';
-  const value = mark('caller');
-  const result = run({ names: `DECLARED ${name}`, secrets: { ...secrets, [name]: value } });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.dump.env[name], value);
-  assert.equal(result.dump.env.DECLARED, secrets.DECLARED);
-  assert.doesNotMatch(result.stderr, /::(error|warning)/);
-  noLeak(result, ['DECLARED']);
-});
-
-test('every SLICC_ name the pipeline sets or exports is refused as a test secret', () => {
-  const used = [...new Set(workflow.match(/SLICC_[A-Z_]+/g))].filter(
-    (name) => name !== 'SLICC_EOF'
-  );
-  for (const extra of ['SLICC_TEST_RETRY', 'SLICC_TEST_TIMES', 'SLICC_PIPELINE_X'])
-    used.push(extra);
-  assert.ok(used.includes('SLICC_REVIEW_CDP') && used.includes('SLICC_ARTIFACTS'));
-  for (const name of used) {
-    const result = run({ names: name, secrets: { ...secrets, [name]: mark('used') } });
-    refused(result);
-    assert.match(
-      result.stderr,
-      /is (a name the step or the runner uses|one of the pipeline's own secrets)/,
-      name
-    );
-  }
-});
-
-test('both Integration tests paths run the step script under the same shell options as the runner default, bash -e', () => {
-  assert.match(secret.run, /\n {2}exec "\$BASH" -e "\$0"\n/);
-  assert.doesNotMatch(secret.run, /exec "\$BASH" [^\n]*(pipefail|--norc|--noprofile)/);
-  assert.ok(!secret.lines.some((line) => /^ {8}shell:/.test(line)));
-  assert.ok(!plain.lines.some((line) => /^ {8}shell:/.test(line)));
-  assert.doesNotMatch(job('test'), /\n {4}defaults:/);
-  const seen = (step) => {
-    const dir = scratch();
-    const log = join(dir, 'options');
-    const hook = join(dir, 'hook.sh');
-    writeFileSync(
-      hook,
-      `trap 'printf "%s|%s|%s\\n" "$0" "$-" "$(set -o | tr -s " \\t" " " | tr "\\n" ",")" >> ${quote(log)}' EXIT\n`
-    );
-    const result = run({ step, env: { BASH_ENV: hook } });
-    assert.equal(result.status, 0, result.stderr);
-    const lines = readFileSync(log, 'utf8')
-      .split('\n')
-      .filter((line) => line.startsWith(`${result.script}|`));
-    assert.equal(lines.length, 1, lines.join('\n'));
-    return lines[0].slice(result.script.length + 1);
-  };
-  const plainOptions = seen(plain);
-  const secretOptions = seen(secret);
-  assert.equal(secretOptions, plainOptions);
-  assert.match(plainOptions.split('|')[0], /e/);
-  assert.match(plainOptions, /pipefail off/);
-});
-
-test('the excluded names are those of deploy-secrets, and test-secrets refuses each, in any case, with a failing step', () => {
-  const line = (text) => /const own = new Set\(\[[^\]]*\]\);/.exec(text)[0];
-  const shared = line(secret.run);
-  assert.equal(line(heredoc('deploy', 'Secrets as environment variables').script), shared);
-  assert.equal(line(heredoc('release', 'Release secrets as environment variables').script), shared);
-  const excluded = [...shared.matchAll(/'([^']+)'/g)].map((match) => match[1]);
-  assert.deepEqual(excluded, [
-    'github_token',
-    'AWS_BEARER_TOKEN_BEDROCK',
-    'SLICC_ISSUES_TOKEN',
-    'CLOUDFLARE_API_TOKEN',
-  ]);
-  for (const name of excluded) {
-    for (const spelled of [name, name.toLowerCase(), name.toUpperCase()]) {
-      const result = run({ names: `DECLARED ${spelled}` });
-      refused(result);
-      assert.match(
-        result.stderr,
-        new RegExp(
-          `::error title=Test secrets::${name.toUpperCase()} is one of the pipeline's own secrets`
-        )
-      );
-    }
-  }
-});
-
-test('malformed names are refused with a failing step that does not print them', () => {
-  const rows = [
-    'DECLARED,SECOND',
-    'DECLARED;SECOND',
-    'DE-CLARED',
-    'DE.CLARED',
-    'DE$CLARED',
-    '$(DECLARED)',
-    '"DECLARED"',
-    '1DECLARED',
-    'DÉCLARED',
-    'DECLARED=x',
-    `L${'A'.repeat(100)}`,
-    'leaked-looking-value-0123456789',
-  ];
-  for (const token of rows) {
-    const result = run({ names: `DECLARED ${token}` });
-    refused(result);
-    assert.match(result.stderr, /name 2 of test-secrets is not a secret name/, token);
-    assert.ok(!result.stderr.includes(token), token);
-  }
-  for (const names of [' ', '\n', '\t \n']) {
-    const result = run({ names });
-    refused(result);
-    assert.match(result.stderr, /names no secret/);
-  }
-});
-
-test('names the step, the shell or the runner use are refused with a failing step', () => {
-  const step = Object.keys(secret.env);
-  const rows = [
-    ...step,
-    'PATH',
-    'HOME',
-    'BASH_ENV',
-    'ENV',
-    'SHELLOPTS',
-    'NODE_OPTIONS',
-    'LD_PRELOAD',
-    'GITHUB_X',
-    'RUNNER_TEMP',
-    'ACTIONS_X',
-    'SLICC_TEST_X',
-    'SLICC_PIPELINE_X',
-    'SLICC_ARTIFACTS',
-    'SLICC_REVIEW_SIDE',
-    'DISPLAY',
-  ];
-  for (const name of rows) {
-    const result = run({ names: name, secrets: { ...secrets, [name]: mark('reserved') } });
-    refused(result);
-    assert.match(result.stderr, new RegExp(`${name} is a name the step or the runner uses`), name);
-  }
-});
-
-test('a secrets object that is not JSON, or a value that cannot be an environment variable, fails the step without printing it', () => {
-  const broken = run({ carrier: `{"DECLARED":"${secrets.DECLARED}"` });
-  refused(broken);
-  assert.ok(!broken.stderr.includes(secrets.DECLARED.slice(0, 12)));
-  assert.match(broken.stderr, /not JSON/);
-  const nul = run({
-    names: 'DECLARED',
-    secrets: { ...secrets, DECLARED: `${secrets.DECLARED}\0x` },
-  });
-  refused(nul);
-  assert.match(nul.stderr, /DECLARED has a value that can't be an environment variable/);
 });
 
 test('GITHUB_RUN_ID, STAGING_URL and the environment url stay as they were', () => {
-  const result = run({ names: 'DECLARED' });
+  const result = run();
   assert.equal(result.dump.env.GITHUB_RUN_ID, '4242');
   assert.equal(result.dump.env.STAGING_URL, 'https://staging.example.test/');
   assert.match(job('deploy'), /\n {6}url: \$\{\{ steps\.publish\.outputs\.url \}\}\n/);

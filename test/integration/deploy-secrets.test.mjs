@@ -13,7 +13,9 @@ const step = workflow.match(
 const script = step.replace(/^ {10}/gm, '');
 const declared = [
   ...workflow.match(/\n {4}secrets:\n((?: {6}.*\n)+)/)[1].matchAll(/^ {6}(\w+):$/gm),
-].map((match) => match[1]);
+]
+  .map((match) => match[1])
+  .filter((name) => !name.startsWith('PIPELINE_TEST_SECRET_'));
 
 const secrets = {
   github_token: 'gh',
