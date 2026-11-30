@@ -124,6 +124,11 @@
       "allowedVersions": "!/^2\\.6\\.[01]$/"
     },
     {
+      "description": "semantic-release is held below 26 until its 26 plugins are stable: the 26 line pulls beta plugins into the provenance release path, and the lockfile update fails against the npm 12 tarball.",
+      "matchPackageNames": ["semantic-release"],
+      "allowedVersions": "<26"
+    },
+    {
       "description": "Packages carried with a patch-package patch. A bump orphans the version-pinned patch, so group them and never automerge.",
       "matchPackageNames": ["@zenfs/core", "@zenfs/dom"],
       "groupName": "patched dependencies",
