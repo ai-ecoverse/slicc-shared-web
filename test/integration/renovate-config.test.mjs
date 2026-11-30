@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -36,11 +36,25 @@ async function resolve(configFile) {
   return JSON.parse(stdout.trim().split('\n').at(-1));
 }
 
-async function offered(configFile, depName, cases) {
+async function looked(configFile, depName, cases) {
   const args = [lookup, dir, repo, configFile, depName, ...cases];
   const { stdout } = await run(process.execPath, args);
-  const result = JSON.parse(stdout.trim().split('\n').at(-1));
+  return JSON.parse(stdout.trim().split('\n').at(-1));
+}
+
+async function offered(configFile, depName, cases) {
+  const result = await looked(configFile, depName, cases);
   return Object.fromEntries(result.map((r) => [`${r.currentValue}:${r.newVersion}`, r.offered]));
+}
+
+async function automerged(configFile, depName, cases) {
+  const result = await looked(configFile, depName, cases);
+  return Object.fromEntries(
+    result.map((r) => [
+      `${r.currentValue}:${r.newVersion}`,
+      r.offered && { automerge: r.automerge, platformAutomerge: r.platformAutomerge },
+    ])
+  );
 }
 
 test("this repo's own Renovate PRs automerge through GitHub auto-merge, like every repo on the preset", async () => {
@@ -75,10 +89,41 @@ test('a repo that extends the preset is never offered @biomejs/biome 2.6.0 or 2.
   assert.deepEqual(await offered(consumer, '@biomejs/biome', Object.keys(cases)), cases);
 });
 
-test('a repo that extends the preset is never offered a major of a semantic-release plugin, only its minors and patches', async () => {
+test('the semantic-release hold is lifted: a repo that extends the preset is offered semantic-release 26 and plugin majors', async () => {
+  const preset = JSON.parse(await readFile(join(repo, 'default.json'), 'utf8'));
+  const matching = (name) =>
+    preset.packageRules.filter((r) => r.matchPackageNames?.some((p) => matchesGlob(name, p)));
+  assert.equal(
+    matching('semantic-release').some((r) => 'allowedVersions' in r),
+    false
+  );
+  assert.equal(
+    matching('@semantic-release/npm').some((r) => r.enabled === false),
+    false
+  );
   const consumer = join(dir, 'semantic-release-consumer.json');
   await writeFile(consumer, JSON.stringify({ extends: ['github>ai-ecoverse/slicc-shared-web'] }));
-  const cases = { '12.0.2:13.0.0': false, '12.0.1:12.1.0': true, '12.0.1:12.0.2': true };
-  for (const plugin of ['@semantic-release/npm', '@semantic-release/git'])
-    assert.deepEqual(await offered(consumer, plugin, Object.keys(cases)), cases, plugin);
+  assert.deepEqual(await offered(consumer, 'semantic-release', ['25.0.9:26.0.0']), {
+    '25.0.9:26.0.0': true,
+  });
+  const cases = { '13.1.5:14.0.0': true, '13.1.5:13.2.0': true, '13.1.5:13.1.6': true };
+  assert.deepEqual(await offered(consumer, '@semantic-release/npm', Object.keys(cases)), cases);
+});
+
+test('semantic-release majors are offered but never automerge, while its minors and patches still do', async () => {
+  const consumer = join(dir, 'semantic-release-automerge-consumer.json');
+  await writeFile(consumer, JSON.stringify({ extends: ['github>ai-ecoverse/slicc-shared-web'] }));
+  const byHand = { automerge: false, platformAutomerge: false };
+  const automatic = { automerge: true, platformAutomerge: true };
+  assert.deepEqual(
+    await automerged(consumer, 'semantic-release', [
+      '25.0.9:26.0.0',
+      '25.0.8:25.1.0',
+      '25.0.8:25.0.9',
+    ]),
+    { '25.0.9:26.0.0': byHand, '25.0.8:25.1.0': automatic, '25.0.8:25.0.9': automatic }
+  );
+  assert.deepEqual(await automerged(consumer, '@semantic-release/npm', ['13.1.5:14.0.0']), {
+    '13.1.5:14.0.0': byHand,
+  });
 });
