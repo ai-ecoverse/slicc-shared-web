@@ -101,3 +101,23 @@ test('the slicc-shared-web package and workflow ref wait out a stale GitHub tag 
     assert.ok(minutes(ages[0]) >= 60, `${updateType} ${ages[0]}`);
   }
 });
+
+function satisfiesBelow(version, range) {
+  const [, bound] = /^<(\d+)$/.exec(range);
+  const [major] = version.split('.').map(Number);
+  return major < Number(bound);
+}
+
+test('semantic-release is held below 26: 26.0.0 and 26.0.1 are blocked, 25.0.9 is allowed', () => {
+  const rules = preset.packageRules.filter((r) =>
+    r.matchPackageNames?.includes('semantic-release')
+  );
+  const hold = rules.find((r) => 'allowedVersions' in r);
+  assert.deepEqual(Object.keys(hold), ['description', 'matchPackageNames', 'allowedVersions']);
+  assert.deepEqual(hold.matchPackageNames, ['semantic-release']);
+  assert.equal(hold.allowedVersions, '<26');
+  assert.equal(rules.filter((r) => 'allowedVersions' in r).length, 1);
+  for (const version of ['26.0.0', '26.0.1'])
+    assert.equal(satisfiesBelow(version, hold.allowedVersions), false, version);
+  assert.equal(satisfiesBelow('25.0.9', hold.allowedVersions), true);
+});
