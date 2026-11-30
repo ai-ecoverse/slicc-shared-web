@@ -422,7 +422,11 @@ jobs:
         run: |
           node --input-type=module >> "$GITHUB_ENV" <<'EOF'
           const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
-          const only = new Set((process.env.DEPLOY_SECRETS ?? '').toUpperCase().split(/\s+/).filter(Boolean));
+          const names = (process.env.DEPLOY_SECRETS ?? '').toUpperCase().split(/\s+/).filter(Boolean);
+          const slots = names.flatMap((name, at) => (name.startsWith('PIPELINE_') ? [at + 1] : []));
+          for (const at of slots) console.error(`::error title=Deploy secrets::entry ${at} of deploy-secrets starts with a prefix the pipeline keeps for its own secrets, so the step exports nothing`);
+          if (slots.length > 0) process.exit(1);
+          const only = new Set(names);
           for (const [key, value] of Object.entries(JSON.parse(process.env.SECRETS))) {
             if (!own.has(key) && only.has(key)) process.stdout.write(`${key}<<SLICC_EOF\n${value}\nSLICC_EOF\n`);
           }
@@ -701,8 +705,8 @@ jobs:
           slicc_name_pattern="^[_$slicc_upper$slicc_lower][_0123456789$slicc_upper$slicc_lower]{0,99}\$"
           slicc_upper_pattern="^[_0123456789$slicc_upper]+\$"
           slicc_own=" GITHUB_TOKEN AWS_BEARER_TOKEN_BEDROCK SLICC_ISSUES_TOKEN CLOUDFLARE_API_TOKEN "
-          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH POSIXLY_CORRECT UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES "
-          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_TEST_SECRET_|BASH|LD_|DYLD_)"
+          slicc_reserved=" SLICC_ARTIFACTS SLICC_REVIEW_SIDE SLICC_REVIEW_LINK SLICC_REVIEW_CDP PATH HOME SHELL ENV IFS PS1 PS2 PS4 CDPATH GLOBIGNORE TMPDIR DISPLAY NODE_OPTIONS NODE_PATH POSIXLY_CORRECT USER LOGNAME TMP TEMP TZ TZDIR LANG LANGUAGE TERM TERMINFO TERMINFO_DIRS TERMCAP EDITOR VISUAL PAGER HOSTNAME HOSTTYPE MACHTYPE OSTYPE PROMPT_COMMAND PROMPT_DIRTRIM FIGNORE FUNCNEST EXECIGNORE GLOBSORT FCEDIT TIMEFORMAT TMOUT IGNOREEOF INPUTRC HOSTFILE CHILD_MAX COLUMNS LINES EMACS INSIDE_EMACS COPROC MAPFILE REPLY COMPREPLY GCONV_PATH GETCONF_DIR HOSTALIASES LOCALDOMAIN LOCPATH NLSPATH RES_OPTIONS I18NPATH ARGP_HELP_FMT DATEMSK MSGVERB SEV_LEVEL LIBC_FATAL_STDERR_ PCPROFILE_OUTPUT _POSIX_OPTION_ORDER UID EUID PPID GROUPS FUNCNAME RANDOM SRANDOM SECONDS LINENO HISTCMD EPOCHSECONDS EPOCHREALTIME DIRSTACK PIPESTATUS OPTIND OPTARG OPTERR PWD OLDPWD SHLVL SHELLOPTS BASH BASHOPTS BASHPID BASH_ENV BASH_VERSINFO _ TEST GLOB FILES SHARD EXTRA_NODE_OPTIONS STAGING_URL FLAKY_RETRY FLAKY STRICT SHA TIMEOUT_MINUTES "
+          slicc_prefixes="^(GITHUB_|RUNNER_|ACTIONS_|SLICC_TEST_|SLICC_PIPELINE_|PIPELINE_TEST_SECRET_|BASH|LD_|DYLD_|LC_|HIST|PS|MAIL|MALLOC_|COMP_|READLINE_|GLIBC_|NIS_|RESOLV_|SEGFAULT_|MEMUSAGE_)"
           slicc_slots=8
           IFS=$' \t\n'
           set -f
@@ -1643,7 +1647,11 @@ jobs:
         run: |
           node --input-type=module >> "$GITHUB_ENV" <<'EOF'
           const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
-          const only = new Set(process.env.RELEASE_SECRETS.toUpperCase().split(/\s+/).filter(Boolean));
+          const names = process.env.RELEASE_SECRETS.toUpperCase().split(/\s+/).filter(Boolean);
+          const slots = names.flatMap((name, at) => (name.startsWith('PIPELINE_') ? [at + 1] : []));
+          for (const at of slots) console.error(`::error title=Release secrets::entry ${at} of release-secrets starts with a prefix the pipeline keeps for its own secrets, so the step exports nothing`);
+          if (slots.length > 0) process.exit(1);
+          const only = new Set(names);
           for (const [key, value] of Object.entries(JSON.parse(process.env.SECRETS))) {
             if (!own.has(key) && only.has(key)) process.stdout.write(`${key}<<SLICC_EOF\n${value}\nSLICC_EOF\n`);
           }

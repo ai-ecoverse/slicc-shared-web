@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   accessSync,
@@ -20,19 +20,40 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { evaluate, job, jobEnv, steps } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const workflow = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
 const linux = process.platform === 'linux';
 const dirs = [];
-const pids = new Set();
-after(() => {
-  for (const pid of pids) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {}
+const xvfbs = new Map();
+const commandLine = (pid) => {
+  try {
+    if (linux) return readFileSync(`/proc/${pid}/cmdline`, 'latin1').split('\0');
+    return execFileSync('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'latin1',
+    })
+      .trim()
+      .split(' ');
+  } catch {
+    return [];
   }
+};
+function stopXvfb(pid) {
+  const fake = xvfbs.get(pid);
+  if (fake === undefined) return false;
+  xvfbs.delete(pid);
+  if (!commandLine(pid).includes(fake)) return false;
+  try {
+    process.kill(pid, 'SIGKILL');
+    return true;
+  } catch {
+    return false;
+  }
+}
+after(() => {
+  for (const pid of [...xvfbs.keys()]) stopXvfb(pid);
   for (const dir of dirs) {
     try {
       chmodSync(dir, 0o700);
@@ -116,11 +137,13 @@ const environ = (pid) =>
   linux
     ? readFileSync('/proc/' + pid + '/environ', 'latin1')
     : execFileSync('/bin/ps', ['-wwE', '-o', 'command=', '-p', String(pid)], { encoding: 'latin1' });
+const hex = (text, encoding) => Buffer.from(text, encoding).toString('hex');
 const chain = [];
 for (let pid = process.pid; pid > 1 && pid !== Number(stop) && chain.length < 20; pid = parent(pid)) {
-  chain.push({ pid, environ: environ(pid) });
+  chain.push({ pid, environ: hex(environ(pid), 'latin1') });
 }
-writeFileSync(out, JSON.stringify({ env: process.env, chain }));
+const env = Object.fromEntries(Object.entries(process.env).map(([key, value]) => [key, hex(value, 'utf8')]));
+writeFileSync(out, JSON.stringify({ env, chain }));
 `;
 const dumper = join(scratch(), 'dump.mjs');
 writeFileSync(dumper, dumpSource);
@@ -142,6 +165,29 @@ function wide(text) {
     ['UTF-32BE', Buffer.concat([Buffer.from([0, 0, 0xfe, 0xff]), be32])],
   ];
 }
+
+const flipFile = 'test/none/flip.test.mjs';
+const flipKnown = JSON.stringify({
+  known: {
+    [createHash('sha256').update(`${flipFile}\u0000flips`).digest('hex').slice(0, 16)]: {
+      issue: 3,
+      commit: null,
+    },
+  },
+  changed: [],
+});
+const junitOf = (body) =>
+  `<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="flips"><testcase name="flips" file="${flipFile}">${body}</testcase></testsuite></testsuites>`;
+const flipTest = (first, retried) =>
+  [
+    'if [ -z "${SLICC_TEST_RETRY-}" ]; then',
+    `  printf '%s\\n' ${quote(junitOf('<failure message="first try"/>'))} > "$SLICC_TEST_JUNIT"`,
+    `  ${dump(first, 1)}`,
+    'else',
+    `  printf '%s\\n' ${quote(junitOf(''))} > "$SLICC_TEST_JUNIT"`,
+    `  ${dump(retried, 0)}`,
+    'fi',
+  ].join('\n');
 
 const runnerFiles = ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GITHUB_PATH'];
 
@@ -167,12 +213,28 @@ function snapshot(path) {
   }
 }
 
-function files(dir, skip) {
+function readDump(path) {
+  if (!existsSync(path)) return undefined;
+  const raw = JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    env: Object.fromEntries(
+      Object.entries(raw.env).map(([key, value]) => [
+        key,
+        Buffer.from(value, 'hex').toString('utf8'),
+      ])
+    ),
+    chain: raw.chain.map(({ pid, environ }) => ({
+      pid,
+      environ: Buffer.from(environ, 'hex').toString('latin1'),
+    })),
+  };
+}
+
+function files(dir) {
   const found = [];
   const walk = (at) => {
     for (const name of readdirSync(at)) {
       const path = join(at, name);
-      if (path === skip) continue;
       let stat;
       try {
         stat = lstatSync(path);
@@ -226,11 +288,11 @@ function fakes(dir) {
   const pidfile = join(dir, 'xvfb.pid');
   writeFileSync(
     join(bin, 'Xvfb'),
-    `#!/bin/bash -p\nprintf '%s\\n' "$$" > ${quote(pidfile)}\nexec ${quote(realSleep)} 60\n`,
+    `#!/bin/bash -p\nprintf '%s\\n' "$$" > ${quote(pidfile)}\nexec -a "$0" ${quote(realSleep)} 60\n`,
     { mode: 0o755 }
   );
   writeFileSync(join(bin, 'sleep'), '#!/bin/bash -p\nexit 0\n', { mode: 0o755 });
-  return { bin, pidfile };
+  return { bin, pidfile, xvfb: join(bin, 'Xvfb') };
 }
 
 function settle(path) {
@@ -249,19 +311,27 @@ function run(options = {}) {
   mkdirSync(join(work, 'harness'), { recursive: true });
   if (!options.noShard) writeFileSync(join(work, 'harness', 'shard.cjs'), '');
   if (options.junitFile) writeFileSync(join(work, 'junit'), '');
+  if (options.flip) {
+    mkdirSync(join(work, 'test', 'none'), { recursive: true });
+    writeFileSync(join(work, flipFile), '');
+  }
   const temp = join(dir, 'temp');
   mkdirSync(temp);
   if (options.flaky)
     copyFileSync(join(root, 'bin', 'slicc-flaky.mjs'), join(temp, 'slicc-flaky.mjs'));
   const out = join(dir, 'dump.json');
   const script = join(dir, 'step.sh');
-  writeFileSync(script, `${step.run}\n`);
+  writeFileSync(script, `${options.run ?? step.run}\n`);
   const fake = fakes(dir);
   const state = options.state ?? { kind: 'file', bytes: '' };
   const env = {
     PATH: `${options.prefixPath ? `${options.prefixPath}:` : ''}${fake.bin}:${options.path ?? process.env.PATH}`,
     HOME: process.env.HOME,
-    TEST: options.test ?? `${options.prefix ?? ''}${dump(out, options.code ?? 0)}`,
+    TEST:
+      options.test ??
+      (options.flip
+        ? flipTest(join(dir, 'first.json'), out)
+        : `${options.prefix ?? ''}${dump(out, options.code ?? 0)}`),
     GLOB: 'test/none/*.test.mjs',
     FILES: '',
     SHARD: '0',
@@ -269,7 +339,7 @@ function run(options = {}) {
     STAGING_URL: 'https://staging.example.test/',
     SLICC_ARTIFACTS: '',
     FLAKY_RETRY: options.flaky ? '1' : '0',
-    FLAKY: '',
+    FLAKY: options.flip === 'known' ? flipKnown : '',
     STRICT: '',
     SHA: 'cafe',
     TIMEOUT_MINUTES: '20',
@@ -298,19 +368,34 @@ function run(options = {}) {
     env,
     encoding: 'utf8',
   });
-  const pidfile = options.pidfile ?? fake.pidfile;
+  const { pidfile, xvfb: xvfbPath } = options.fake ?? fake;
   if (existsSync(out)) settle(pidfile);
   const xvfb = existsSync(pidfile) ? Number(readFileSync(pidfile, 'utf8')) : undefined;
-  if (xvfb) pids.add(xvfb);
+  if (xvfb) xvfbs.set(xvfb, xvfbPath);
   const held = options.holders ? holders(pieces(given)) : undefined;
-  if (xvfb) {
-    try {
-      process.kill(xvfb, 'SIGKILL');
-    } catch {}
-  }
+  const stopped = xvfb ? stopXvfb(xvfb) : false;
   const after = Object.fromEntries(runnerFiles.map((name) => [name, snapshot(paths[name])]));
-  const seen = existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : undefined;
-  return { ...result, dump: seen, dir, out, after, paths, script, env, given, xvfb, held };
+  const seen = readDump(out);
+  const first = readDump(join(dir, 'first.json'));
+  const dumps = [seen, first].filter(Boolean);
+  return {
+    ...result,
+    dump: seen,
+    first,
+    dumps,
+    dir,
+    work,
+    temp,
+    out,
+    after,
+    paths,
+    script,
+    env,
+    given,
+    xvfb,
+    stopped,
+    held,
+  };
 }
 
 function before(state) {
@@ -327,23 +412,31 @@ function noLeak(result, allowed = []) {
     assert.ok(!result.stdout.includes(value), 'a slot value in the step stdout');
     assert.ok(!result.stderr.includes(value), 'a slot value in the step stderr');
   }
-  for (const { path, text } of files(result.dir, result.out)) {
+  const scanned = files(result.dir);
+  assert.equal(
+    scanned.some(({ path }) => path === result.out),
+    existsSync(result.out),
+    'the scan covers the environment dump'
+  );
+  for (const { path, text } of scanned) {
     for (const value of all) assert.ok(!text.includes(value), `a slot value in ${path}`);
   }
-  if (!result.dump) return;
-  for (const [key, value] of Object.entries(result.dump.env)) {
-    assert.ok(!key.startsWith('PIPELINE_TEST_SECRET_'), key);
-    assert.notEqual(key, input);
-    for (const bad of forbidden) assert.ok(!value.includes(bad), `an undeclared value in ${key}`);
-  }
-  for (const { pid, environ } of result.dump.chain.slice(0, -1)) {
-    assert.doesNotMatch(
-      environ,
-      /(^|[\0 ])PIPELINE_TEST_SECRET_\d=/,
-      `a slot in the environment of ${pid}`
-    );
-    assert.ok(!environ.includes(`${input}=`), `the names in the environment of ${pid}`);
-    for (const bad of forbidden) assert.ok(!environ.includes(bad), `an undeclared value in ${pid}`);
+  for (const dump of result.dumps) {
+    for (const [key, value] of Object.entries(dump.env)) {
+      assert.ok(!key.startsWith('PIPELINE_TEST_SECRET_'), key);
+      assert.notEqual(key, input);
+      for (const bad of forbidden) assert.ok(!value.includes(bad), `an undeclared value in ${key}`);
+    }
+    for (const { pid, environ } of dump.chain.slice(0, -1)) {
+      assert.doesNotMatch(
+        environ,
+        /(^|[\0 ])PIPELINE_TEST_SECRET_\d=/,
+        `a slot in the environment of ${pid}`
+      );
+      assert.ok(!environ.includes(`${input}=`), `the names in the environment of ${pid}`);
+      for (const bad of forbidden)
+        assert.ok(!environ.includes(bad), `an undeclared value in ${pid}`);
+    }
   }
 }
 
@@ -591,6 +684,25 @@ test('after the step no process but the test command held a declared value: Xvfb
   delivered(result, { DECLARED: values.DECLARED, SECOND: values.SECOND });
 });
 
+test('the teardown kills a recorded Xvfb only while its command line is still the fake Xvfb, and only once', () => {
+  const result = run();
+  assert.ok(result.xvfb, 'the step started Xvfb');
+  assert.equal(result.stopped, true);
+  assert.equal(xvfbs.has(result.xvfb), false);
+  assert.equal(stopXvfb(result.xvfb), false);
+  const other = spawn(realSleep, ['60'], { stdio: 'ignore' });
+  try {
+    xvfbs.set(other.pid, fakes(scratch()).xvfb);
+    assert.equal(stopXvfb(other.pid), false);
+    assert.equal(xvfbs.has(other.pid), false);
+    assert.equal(other.exitCode, null);
+    assert.equal(other.signalCode, null);
+    process.kill(other.pid, 0);
+  } finally {
+    other.kill('SIGKILL');
+  }
+});
+
 function canaries(dir, declared) {
   const fake = fakes(dir);
   const bin = join(dir, 'canary-bin');
@@ -599,8 +711,8 @@ function canaries(dir, declared) {
   writeFileSync(log, '');
   const slotTest = slots.map((slot) => `\${${slot}+x}`).join('');
   const declaredTest = declared.map((name) => `\${${name}+x}`).join('');
-  const record = (label, isCommand) =>
-    `s=0; d=0; c=0; [ -z "${slotTest}" ] || s=1; [ -z "${declaredTest}" ] || d=1; ${isCommand} && c=1; printf '%s %s %s %s\\n' ${quote(label)} "$s" "$d" "$c" >> ${quote(log)}`;
+  const record = (label, isCommand, argv = false) =>
+    `s=0; d=0; c=0; [ -z "${slotTest}" ] || s=1; [ -z "${declaredTest}" ] || d=1; ${isCommand} && c=1; printf '%s\\0' ${quote(label)} "$s" "$d" "$c" ${argv ? '"$#" "$@"' : '0'} >> ${quote(log)}`;
   const seen = new Set();
   const path = `${fake.bin}:${process.env.PATH}`;
   for (const folder of path.split(':')) {
@@ -622,7 +734,7 @@ function canaries(dir, declared) {
       seen.add(name);
       writeFileSync(
         join(bin, name),
-        `#!/bin/bash -p\n${record(`exe:${name}`, '[ "$1 $2 $3" = "-eo pipefail -c" ] && [ "$4" = "$TEST" ]')}\nexec ${quote(real)} "$@"\n`,
+        `#!/bin/bash -p\n${record(`exe:${name}`, 'false', true)}\nexec ${quote(real)} "$@"\n`,
         { mode: 0o755 }
       );
     }
@@ -639,63 +751,118 @@ function canaries(dir, declared) {
   for (const name of ['fs', 'path', 'child_process', 'os', 'util'])
     writeFileSync(
       join(modules, `${name}.js`),
-      `require('node:fs').appendFileSync(${JSON.stringify(log)}, 'node-path:${name} 1 1 0\\n');\n`
+      `require('node:fs').appendFileSync(${JSON.stringify(log)}, ${JSON.stringify([`node-path:${name}`, '1', '1', '0', '0', ''].join('\0'))});\n`
     );
   return {
     bin,
     fake,
     count: seen.size,
     env: { BASH_ENV: bashEnv, ENV: bashEnv, NODE_PATH: modules, ...functions },
-    records: () =>
-      readFileSync(log, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => {
-          const [label, slot, declaredHere, isCommand] = line.split(' ');
-          return {
-            label,
-            slot: slot === '1',
-            declared: declaredHere === '1',
-            command: isCommand === '1',
-          };
-        }),
+    records: () => {
+      const fields = readFileSync(log, 'latin1').split('\0');
+      const found = [];
+      for (let at = 0; at + 5 <= fields.length; ) {
+        const [label, slot, declaredHere, isCommand, count] = fields.slice(at, at + 5);
+        const args = fields.slice(at + 5, at + 5 + Number(count));
+        found.push({
+          label,
+          slot: slot === '1',
+          declared: declaredHere === '1',
+          command: isCommand === '1',
+          args,
+        });
+        at += 5 + Number(count);
+      }
+      return found;
+    },
   };
 }
 
-test('canaries: BASH_ENV, exported functions named like the prelude builtins, a canary for every command name on PATH and NODE_PATH never run with a slot in the environment', () => {
+const launchers = (env) => [
+  ['bash', '-eo', 'pipefail', '-c', env.TEST],
+  ['node', join(env.RUNNER_TEMP, 'slicc-flaky.mjs'), 'retry'],
+];
+
+const launches = (entry, accepted) =>
+  entry.label.startsWith('exe:') &&
+  accepted.some((argv) => isDeepStrictEqual([entry.label.slice(4), ...entry.args], argv));
+
+function violations(records, accepted) {
+  const found = [];
+  for (const entry of records) {
+    const exe = entry.label.startsWith('exe:');
+    const command = exe ? launches(entry, accepted) : entry.command;
+    if (entry.slot) found.push(`${entry.label} ran with a slot in its environment`);
+    if (entry.declared && !command)
+      found.push(`${entry.label} held a declared value and is not an accepted launcher`);
+    if (!exe && !command) found.push(`${entry.label} ran in the step`);
+  }
+  return found;
+}
+
+test('canaries: BASH_ENV, exported functions named like the prelude builtins, a canary for every command name on PATH and NODE_PATH never run with a slot in the environment, and only the launchers bash -eo pipefail -c "$TEST" and node "$RUNNER_TEMP/slicc-flaky.mjs" retry hold a declared value', () => {
   const declared = ['DECLARED', 'HEREDOC'];
-  const dir = scratch();
-  const fixture = canaries(dir, declared);
-  assert.ok(fixture.count > 50, String(fixture.count));
-  assert.ok(existsSync(join(fixture.bin, 'node')) && existsSync(join(fixture.bin, 'bash')));
-  const result = run({
-    names: 'DECLARED HEREDOC',
-    slots: [values.DECLARED, values.HEREDOC],
-    prefixPath: fixture.bin,
-    env: fixture.env,
-    pidfile: fixture.fake.pidfile,
-  });
-  assert.ok(result.xvfb, 'the step started Xvfb through its canary');
-  assert.equal(result.status, 0, result.stderr);
-  delivered(result, { DECLARED: values.DECLARED, HEREDOC: values.HEREDOC });
-  noLeak(result, result.given);
-  const records = fixture.records();
+  const canaryRun = (options = {}) => {
+    const fixture = canaries(scratch(), declared);
+    const result = run({
+      names: 'DECLARED HEREDOC',
+      slots: [values.DECLARED, values.HEREDOC],
+      prefixPath: fixture.bin,
+      env: fixture.env,
+      fake: fixture.fake,
+      ...options,
+    });
+    assert.ok(result.xvfb, 'the step started Xvfb through its canary');
+    assert.equal(result.status, 0, result.stderr);
+    delivered(result, { DECLARED: values.DECLARED, HEREDOC: values.HEREDOC });
+    noLeak(result, result.given);
+    const records = fixture.records();
+    assert.ok(!records.some((entry) => entry.label.startsWith('node-path:')));
+    assert.ok(!records.some((entry) => entry.label.startsWith('function:')));
+    return { fixture, records, accepted: launchers(result.env) };
+  };
+  const direct = canaryRun();
+  assert.ok(direct.fixture.count > 50, String(direct.fixture.count));
   assert.ok(
-    records.some((entry) => entry.label === 'exe:node'),
+    existsSync(join(direct.fixture.bin, 'node')) && existsSync(join(direct.fixture.bin, 'bash'))
+  );
+  assert.ok(
+    direct.records.some((entry) => entry.label === 'exe:node'),
     'the step ran node through PATH'
   );
-  assert.ok(
-    records.some((entry) => entry.label === 'exe:bash' && entry.command),
-    'the command ran'
+  assert.deepEqual(
+    direct.records.filter((entry) => launches(entry, direct.accepted)).map((entry) => entry.label),
+    ['exe:bash'],
+    'the command ran through bash -eo pipefail -c "$TEST"'
   );
-  for (const entry of records) {
-    assert.equal(entry.slot, false, `${entry.label} ran with a slot in its environment`);
-    if (entry.declared)
-      assert.ok(entry.command, `${entry.label} held a declared value before the command`);
-    if (!entry.label.startsWith('exe:')) assert.ok(entry.command, `${entry.label} ran in the step`);
+  assert.deepEqual(violations(direct.records, direct.accepted), []);
+  const flaky = canaryRun({ flaky: true, flip: 'known' });
+  assert.deepEqual(
+    flaky.records
+      .filter((entry) => launches(entry, flaky.accepted))
+      .map((entry) => [entry.label, entry.declared]),
+    [
+      ['exe:node', true],
+      ['exe:bash', true],
+      ['exe:bash', true],
+    ],
+    'the flaky rerun ran node "$RUNNER_TEMP/slicc-flaky.mjs" retry, then the command and its retry through bash'
+  );
+  assert.deepEqual(violations(flaky.records, flaky.accepted), []);
+  const line = 'bash -eo pipefail -c "$TEST"';
+  for (const [label, other, culprit] of [
+    ['a different shim', `env ${line}`, 'exe:env'],
+    ['a different argument vector', 'bash -o pipefail -ec "$TEST"', 'exe:bash'],
+  ]) {
+    const changed = canaryRun({
+      run: `${secret.run.slice(0, -command.length)}${command.replace(line, other)}`,
+    });
+    assert.deepEqual(
+      violations(changed.records, changed.accepted),
+      [`${culprit} held a declared value and is not an accepted launcher`],
+      label
+    );
   }
-  assert.ok(!records.some((entry) => entry.label.startsWith('node-path:')));
-  assert.ok(!records.some((entry) => entry.label.startsWith('function:')));
 });
 
 test('a name with no value is unset in the test command even when the environment already defines it, with a warning naming only its position and slot', () => {
@@ -832,8 +999,43 @@ test('names the step, the shell or the runner use are refused, printed only when
     'PWD',
     'SHLVL',
     '_',
+    'LANG',
+    'LANGUAGE',
+    'TZ',
+    'TMPDIR',
+    'PS1',
+    'PS2',
+    'PS4',
+    'PROMPT_COMMAND',
+    'CDPATH',
+    'GLOBIGNORE',
+    'FIGNORE',
+    'FUNCNEST',
+    'TERM',
+    'TERMINFO',
+    'GCONV_PATH',
+    'LOCPATH',
+    'NLSPATH',
+    'RES_OPTIONS',
+    'HOSTALIASES',
+    'TMP',
+    'TEMP',
+    'SHELL',
+    'USER',
+    'LOGNAME',
+    'OLDPWD',
+    'EDITOR',
+    'VISUAL',
+    'PAGER',
+    'HISTCMD',
+    'POSIXLY_CORRECT',
+    'TMOUT',
+    'GETCONF_DIR',
+    'LOCALDOMAIN',
+    'TZDIR',
   ])
     assert.ok(reserved.includes(name), name);
+  assert.equal(new Set(reserved).size, reserved.length);
   for (const name of reserved) {
     const result = run({ names: name.toLowerCase(), slots: [mark('reserved')] });
     refused(result);
@@ -855,8 +1057,35 @@ test('names the step, the shell or the runner use are refused, printed only when
     'BASH_FUNC_X',
     'BASHX_KEY',
     'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
     'DYLD_X_KEY',
+    'DYLD_INSERT_LIBRARIES',
+    'LC_ALL',
+    'LC_CTYPE',
+    'LC_MESSAGES',
+    'HISTFILE',
+    'HISTSIZE',
+    'HISTFILESIZE',
+    'HISTCONTROL',
+    'HISTIGNORE',
+    'HISTTIMEFORMAT',
+    'PS0',
+    'PS3',
+    'MAIL',
+    'MAILCHECK',
+    'MAILPATH',
+    'MALLOC_CHECK_',
+    'MALLOC_ARENA_MAX',
+    'MALLOC_PERTURB_',
+    'COMP_WORDBREAKS',
+    'READLINE_LINE',
+    'GLIBC_TUNABLES',
+    'NIS_PATH',
+    'RESOLV_HOST_CONF',
+    'SEGFAULT_SIGNALS',
+    'MEMUSAGE_OUTPUT',
   ];
+  for (const name of prefixed) assert.ok(!reserved.includes(name), name);
   for (const name of prefixed) {
     const result = run({ names: `DECLARED ${name}`, slots: [values.DECLARED, mark('prefixed')] });
     refused(result);
@@ -952,11 +1181,35 @@ test('the step shell ignores BASH_ENV and imported functions, and both paths sto
   }
 });
 
-test('the flaky rerun runs the tests with the declared values and without a slot', () => {
+test('the flaky rerun runs the tests with the declared values and without a slot, a failing JUnit report then a real retry included', () => {
   const result = run({ flaky: true });
   assert.equal(result.status, 0, result.stderr);
   delivered(result, { DECLARED: values.DECLARED });
   noLeak(result, result.given);
+  for (const flip of ['known', 'new']) {
+    const a = run({ step: plain, flaky: true, flip });
+    const b = run({ flaky: true, flip });
+    assert.equal(b.status, a.status, `${flip} ${b.stderr}`);
+    assert.equal(b.status, flip === 'known' ? 0 : 1, `${flip} ${b.stdout}`);
+    for (const r of [a, b]) {
+      assert.match(r.stdout, /flaky: shard 0: rerunning test\/none\/flip\.test\.mjs/, flip);
+      assert.ok(r.first, `${flip}: the first run did not run`);
+      assert.ok(r.dump, `${flip}: the retry did not run`);
+      assert.equal(r.first.env.SLICC_TEST_RETRY, undefined);
+      assert.equal(r.dump.env.SLICC_TEST_RETRY, '1');
+      assert.equal(r.dump.env.SLICC_TEST_SHARD, 'retry');
+      assert.ok(existsSync(join(r.work, 'junit', '0.retry.xml')), flip);
+      const record = JSON.parse(readFileSync(join(r.work, 'junit', '0.flaky.json'), 'utf8'));
+      assert.equal(record.rerun?.exit, 0, flip);
+      assert.deepEqual(
+        record.rows.map((entry) => [entry.file, entry.name, entry.first, entry.retry, entry.kind]),
+        [[flipFile, 'flips', 'fail', 'pass', flip]]
+      );
+    }
+    delivered(b, { DECLARED: values.DECLARED });
+    assert.equal(b.first.env.DECLARED, values.DECLARED);
+    noLeak(b, b.given);
+  }
   const a = run({ step: plain, flaky: true, code: 4 });
   const b = run({ flaky: true, code: 4 });
   assert.equal(b.status, a.status, b.stderr);
