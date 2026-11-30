@@ -121,3 +121,18 @@ test('semantic-release is held below 26: 26.0.0 and 26.0.1 are blocked, 25.0.9 i
     assert.equal(satisfiesBelow(version, hold.allowedVersions), false, version);
   assert.equal(satisfiesBelow('25.0.9', hold.allowedVersions), true);
 });
+
+test('the rule against majors of slicc-shared-web keeps its match, its enabled false and its contract', () => {
+  const rule = preset.packageRules.find((r) =>
+    r.description?.startsWith('Never offer a major of slicc-shared-web')
+  );
+  assert.ok(rule);
+  assert.deepEqual(rule.matchPackageNames, names);
+  assert.deepEqual(rule.matchUpdateTypes, ['major']);
+  assert.equal(rule.enabled, false);
+  for (const phrase of [
+    'Never offer a major of slicc-shared-web',
+    'a repo moves to the next major by hand',
+  ])
+    assert.ok(rule.description.includes(phrase), phrase);
+});
