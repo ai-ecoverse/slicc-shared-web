@@ -172,8 +172,7 @@ test('the publish step runs always, right after deploy, never fails, and reads o
   assert.equal(publish.if, 'always()');
   assert.equal(publish.continueOnError, true);
   assert.deepEqual(publish.env, {
-    OUTCOME: '${{ steps.deploy.outcome }}',
-    RAW: '${{ steps.deploy.outputs.url }}',
+    RAW: "${{ steps.deploy.outcome == 'success' && steps.deploy.outputs.url || '' }}",
   });
   assert.match(publish.run, /^set \+e\n/);
   assert.match(publish.run, /\nexit 0$/);
@@ -249,6 +248,24 @@ test('a failed, cancelled or skipped deploy with a valid url ends empty, and the
   for (const outcome of ['failure', 'cancelled', 'skipped', ''])
     assert.equal(cleanedOf('https://example.test/path', outcome), '', outcome);
   assert.equal(cleanedOf('https://example.test/path'), 'https://example.test/path');
+});
+
+test('a failed, cancelled or skipped deploy puts no url in the publish step environment, which the runner prints before the step', () => {
+  const url = 'https://example.test/secret-path?token=x';
+  for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
+    const context = { ...contextOf(outcome, { url }), failed: false };
+    const env = Object.fromEntries(
+      Object.entries(publish.env).map(([key, value]) => [key, String(evaluate(value, context))])
+    );
+    assert.deepEqual(env, { RAW: '' }, outcome);
+  }
+  const success = { ...contextOf('success', { url }), failed: false };
+  assert.equal(String(evaluate(publish.env.RAW, success)), url);
+  const failed = pipeline(`url=${url}\n`, { code: 2 });
+  assert.equal(failed.deployOutputs.url, url);
+  assert.ok(!(failed.published.stdout + failed.published.stderr).includes('secret-path'));
+  assert.equal(failed.published.file, 'url=\n');
+  assert.equal(failed.value, '');
 });
 
 test('a deploy killed mid-command leaves no link', () => {

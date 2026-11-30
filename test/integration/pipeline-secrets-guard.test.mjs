@@ -227,7 +227,15 @@ const launcherOf = (kindName, env) =>
 
 test('no step reads the whole secrets object or indexes it, and every secret a step reads is one the pipeline declares', () => {
   assert.doesNotMatch(workflow, /toJSON\(\s*secrets\s*\)/i);
-  assert.doesNotMatch(workflow, /(?<![\w.-])secrets\s*\[/);
+  assert.doesNotMatch(workflow, /(?<![\w.-])secrets\s*\[/i);
+  const anyCase = [...workflow.matchAll(/(?<![\w.-])secrets\s*\.\s*([A-Za-z_][\w-]*)/gi)];
+  for (const [match] of anyCase) assert.match(match, /^secrets\.[A-Z_][A-Z0-9_]*$/, match);
+  const contexts = [...workflow.matchAll(/\$\{\{([^}]*)\}\}/g)].map((match) => match[1]);
+  for (const expression of contexts)
+    assert.doesNotMatch(expression, /(?<![\w.-])secrets(?!\.[A-Z_])/i, expression);
+  const top = workflow.slice(workflow.indexOf('\nenv:\n'), workflow.indexOf('\njobs:\n'));
+  assert.ok(top.startsWith('\nenv:\n'));
+  assert.doesNotMatch(top, /secrets/i);
   assert.doesNotMatch(workflow, /\$\{\{[^}]*(?<![\w.-])secrets\b(?!\.[A-Za-z_])[^}]*\}\}/);
   const read = [...workflow.matchAll(/(?<![\w.-])secrets\.([A-Za-z_][\w-]*)/g)].map(
     (match) => match[1]
@@ -252,7 +260,7 @@ test('each slot family is read only in the env of the steps that run its command
   assert.doesNotMatch(head.slice(head.indexOf('\npermissions:')), /PIPELINE_/);
   for (const name of jobNames) {
     const header = job(name).split(/\n {6}- /)[0];
-    assert.doesNotMatch(header, /PIPELINE_|secrets\./, name);
+    assert.doesNotMatch(header, /PIPELINE_|secrets\s*\./i, name);
     assert.deepEqual(
       Object.keys(jobEnv(name)).filter((key) => key.startsWith('PIPELINE_')),
       []
@@ -872,4 +880,90 @@ test('the release step keeps the exit status of semantic-release, restores node_
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.match(skipped.stdout, /no release on .*, so after-release doesn't run/);
   assert.equal(existsSync(join(dir, 'ran.json')), false);
+});
+
+const sinkNames = [
+  'CHROME_PATH',
+  'SLICC_HARNESS_EXTENSION',
+  'SLICC_CDP_URL',
+  'SLICC_BROWSERS_PATH',
+  'SLICC_RUNNER_NAME',
+  'LOCALAPPDATA',
+  'PROGRAMFILES',
+  'LEFTHOOK_VERBOSE',
+  'DEBUG',
+  'EMAIL',
+  'PREFIX',
+  'DESTDIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'GH_URL',
+  'GH_PREFIX',
+  'APPVEYOR',
+  'BUILD_BUILDURI',
+  'BITBUCKET_BUILD_NUMBER',
+  'BITRISE_IO',
+  'BUDDY_WORKSPACE_ID',
+  'BUILDKITE',
+  'CIRCLECI',
+  'CIRRUS_CI',
+  'CF_PAGES',
+  'CODEBUILD_BUILD_ID',
+  'CF_BUILD_ID',
+  'CI_NAME',
+  'DRONE',
+];
+const sinkPrefixed = [
+  'GIT_AUTHOR_NAME',
+  'git_author_email',
+  'Git_Committer_Name',
+  'GIT_COMMITTER_EMAIL',
+  'GIT_TRACE',
+  'GIT_CONFIG_GLOBAL',
+  'XDG_CACHE_HOME',
+  'xdg_config_home',
+];
+
+test('names whose value the pipeline tools, git, semantic-release, npm, the harness or the browser helper echo into a log, an error, a pushed record or an uploaded file are refused in all four slot steps, and GITLAB_TOKEN is delivered', () => {
+  const reserved = /slicc_reserved=" ([^"]*) "/
+    .exec(sharedBlock(kinds.deploy.step.run).block)[1]
+    .split(' ');
+  for (const name of sinkNames) assert.ok(reserved.includes(name), name);
+  for (const name of sinkPrefixed) assert.ok(!reserved.includes(name.toUpperCase()), name);
+  for (const kindName of Object.keys(kinds)) {
+    const { input: name } = kinds[kindName];
+    for (const sink of sinkNames) {
+      const result = run(kindName, {
+        names: `DECLARED ${sink.toLowerCase()}`,
+        slots: [values.DECLARED, mark('sink')],
+      });
+      refused(
+        result,
+        `${sink} is a name the step, the shell or the runner uses, so ${name} can't name it`
+      );
+    }
+    for (const sink of sinkPrefixed) {
+      const result = run(kindName, {
+        names: `DECLARED ${sink}`,
+        slots: [values.DECLARED, mark('sink')],
+      });
+      refused(
+        result,
+        `entry 2 of ${name} starts with a prefix the step, the shell or the runner uses, so ${name} can't name it`
+      );
+      assert.ok(!result.stderr.toUpperCase().includes(sink.toUpperCase()), `${kindName} ${sink}`);
+    }
+    const token = mark('gitlab');
+    const accepted = run(kindName, {
+      names: 'GITLAB_TOKEN GITHUBISH_KEY XDGISH_KEY',
+      slots: [token, values.SECOND, values.THIRD],
+    });
+    assert.equal(accepted.status, 0, `${kindName} ${accepted.stderr}`);
+    assert.equal(accepted.dump.env.GITLAB_TOKEN, token, kindName);
+    assert.equal(accepted.dump.env.GITHUBISH_KEY, values.SECOND, kindName);
+    assert.equal(accepted.dump.env.XDGISH_KEY, values.THIRD, kindName);
+    noLeak(accepted);
+  }
 });
