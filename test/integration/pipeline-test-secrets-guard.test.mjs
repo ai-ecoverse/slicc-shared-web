@@ -1006,6 +1006,17 @@ test('names the step, the shell or the runner use are refused, printed only when
     'PS1',
     'PS2',
     'PS4',
+    'PS0',
+    'PS3',
+    'MAIL',
+    'MAILCHECK',
+    'MAILPATH',
+    'HISTFILE',
+    'HISTSIZE',
+    'HISTFILESIZE',
+    'HISTCONTROL',
+    'HISTIGNORE',
+    'HISTTIMEFORMAT',
     'PROMPT_COMMAND',
     'CDPATH',
     'GLOBIGNORE',
@@ -1063,17 +1074,6 @@ test('names the step, the shell or the runner use are refused, printed only when
     'LC_ALL',
     'LC_CTYPE',
     'LC_MESSAGES',
-    'HISTFILE',
-    'HISTSIZE',
-    'HISTFILESIZE',
-    'HISTCONTROL',
-    'HISTIGNORE',
-    'HISTTIMEFORMAT',
-    'PS0',
-    'PS3',
-    'MAIL',
-    'MAILCHECK',
-    'MAILPATH',
     'MALLOC_CHECK_',
     'MALLOC_ARENA_MAX',
     'MALLOC_PERTURB_',
@@ -1086,6 +1086,15 @@ test('names the step, the shell or the runner use are refused, printed only when
     'MEMUSAGE_OUTPUT',
   ];
   for (const name of prefixed) assert.ok(!reserved.includes(name), name);
+  const ordinary = ['PSQL_PASSWORD', 'MAILGUN_KEY', 'HISTORY_API_KEY'];
+  const given = ordinary.map((name) => mark(name));
+  const accepted = run({ names: ordinary.join(' '), slots: given });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.ok(accepted.dump, 'the test command ran');
+  for (const [at, name] of ordinary.entries())
+    assert.equal(accepted.dump.env[name], given[at], name);
+  assert.doesNotMatch(accepted.stderr, /::(error|warning)/);
+  noLeak(accepted, given);
   for (const name of prefixed) {
     const result = run({ names: `DECLARED ${name}`, slots: [values.DECLARED, mark('prefixed')] });
     refused(result);
