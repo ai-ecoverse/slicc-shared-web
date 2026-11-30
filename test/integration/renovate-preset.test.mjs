@@ -10,7 +10,8 @@ function enabled(packageName, updateType) {
   let result = true;
   for (const rule of preset.packageRules) {
     if (!('enabled' in rule)) continue;
-    if (!rule.matchPackageNames?.includes(packageName)) continue;
+    const patterns = rule.matchPackageNames ?? [];
+    if (!patterns.some((p) => p === packageName || matchesGlob(packageName, p))) continue;
     if (rule.matchUpdateTypes && !rule.matchUpdateTypes.includes(updateType)) continue;
     result = rule.enabled;
   }
@@ -120,6 +121,32 @@ test('semantic-release is held below 26: 26.0.0 and 26.0.1 are blocked, 25.0.9 i
   for (const version of ['26.0.0', '26.0.1'])
     assert.equal(satisfiesBelow(version, hold.allowedVersions), false, version);
   assert.equal(satisfiesBelow('25.0.9', hold.allowedVersions), true);
+  for (const phrase of ['held below 26', 'until'])
+    assert.ok(hold.description.includes(phrase), phrase);
+});
+
+const plugins = ['@semantic-release/npm', '@semantic-release/git'];
+
+test('majors of the semantic-release plugins are held with semantic-release, minors and patches update', () => {
+  const rule = preset.packageRules.find(
+    (r) =>
+      r.enabled === false &&
+      plugins.every((n) => r.matchPackageNames?.some((p) => matchesGlob(n, p)))
+  );
+  assert.ok(rule);
+  assert.deepEqual(rule.matchUpdateTypes, ['major']);
+  assert.equal(rule.allowedVersions, undefined);
+  assert.equal(
+    rule.matchPackageNames.some((p) => matchesGlob('semantic-release', p)),
+    false
+  );
+  for (const phrase of ['held with semantic-release', 'lifted together'])
+    assert.ok(rule.description.includes(phrase), phrase);
+  for (const name of plugins) {
+    assert.equal(enabled(name, 'major'), false, `${name} major`);
+    for (const updateType of ['minor', 'patch'])
+      assert.equal(enabled(name, updateType), true, `${name} ${updateType}`);
+  }
 });
 
 test('the rule against majors of slicc-shared-web keeps its match, its enabled false and its contract', () => {
