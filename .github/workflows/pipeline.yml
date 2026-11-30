@@ -167,7 +167,6 @@ jobs:
       shards: ${{ steps.shards.outputs.shards }}
       total: ${{ steps.shards.outputs.total }}
       review: ${{ steps.review.outputs.review }}
-      private: ${{ steps.review.outputs.private }}
       claude-bots: ${{ steps.bots.outputs.claude }}
       codex-bots: ${{ steps.bots.outputs.codex }}
       bedrock: ${{ steps.bedrock.outputs.bedrock }}
@@ -178,7 +177,6 @@ jobs:
       contents: read
       actions: read
       issues: read
-      pull-requests: read
     steps:
       - id: bedrock
         env:
@@ -339,45 +337,16 @@ jobs:
           SENDER: ${{ github.event.sender.login }}
           RENOVATE_GROUPS: ${{ inputs.review-renovate }}
           RENOVATE_BOTS: ${{ steps.bots.outputs.bots }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-          PR: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          node --input-type=module <<'EOF'
-          import { appendFileSync } from 'node:fs';
+          node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
           import { matchesGlob } from 'node:path';
-          const { EVENT, BRANCH, AUTHOR, SENDER, RENOVATE_GROUPS, RENOVATE_BOTS, LABELS, PR, GH_TOKEN, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_OUTPUT } = process.env;
+          const { EVENT, BRANCH, AUTHOR, SENDER, RENOVATE_GROUPS, RENOVATE_BOTS } = process.env;
           const slug = BRANCH.replace(/^renovate\//, '').replace(/^major-/, '');
           const groups = RENOVATE_GROUPS.split('\n').map((group) => group.trim()).filter(Boolean);
           const senders = ['renovate[bot]', ...RENOVATE_BOTS.split(',').filter(Boolean).map((bot) => `${bot}[bot]`)];
           const renovate = AUTHOR === 'renovate[bot]' && senders.includes(SENDER.toLowerCase()) && BRANCH.startsWith('renovate/');
-          const wanted = EVENT === 'pull_request' && (!renovate || groups.some((group) => matchesGlob(slug, group)));
-          const LABEL = 'private-fix';
-          const named = (labels) => Array.isArray(labels) && labels.some((label) => label === LABEL || label?.name === LABEL);
-          const labelled = async () => {
-            if (EVENT !== 'pull_request') return false;
-            if (named(JSON.parse(LABELS || '[]'))) return true;
-            if (!wanted) return false;
-            let last = '';
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, 5000 * (attempt - 1)));
-              try {
-                const res = await fetch(`${api}/repos/${repo}/issues/${PR}/labels?per_page=100`, { headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30000) });
-                if (!res.ok) throw new Error(`${res.status}`);
-                const labels = await res.json();
-                if (!Array.isArray(labels)) throw new Error('not a list');
-                return named(labels);
-              } catch (error) {
-                last = error.message;
-              }
-            }
-            console.log(`::error title=Review::could not read the labels of pull request ${PR} after 3 attempts (${last}), so no review starts: re-run the job`);
-            process.exit(1);
-          };
-          const hidden = await labelled();
-          const lines = [`review=${wanted && !hidden}`, `private=${hidden}`];
-          appendFileSync(GITHUB_OUTPUT, `${lines.join('\n')}\n`);
-          console.log(hidden ? 'bot review skipped: private-fix' : lines.join('\n'));
+          const review = EVENT === 'pull_request' && (!renovate || groups.some((group) => matchesGlob(slug, group)));
+          console.log(`review=${review}`);
           EOF
 
       - id: flaky
@@ -1245,7 +1214,6 @@ jobs:
           Answer with JSON that matches the schema you were given:
           - verdict: "approved" or "denied".
           - summary: a few sentences on the change and your verdict.
-            If one of pr.json's labels is exactly private-fix, the change fixes something kept private until release: the summary says only what the change does, never what was exposed or broken before it, with no exploit steps or reproduction detail. Report every finding in full, worded the same way: the change it needs, not the old exposure.
           - comments: findings on lines the pull request adds or changes, with path relative to the repository root and the line number in the head.
           - issues: problems worth tracking outside this pull request, each with repo as owner/name, a title, a body and security.
             Leave out any that $RUNNER_TEMP/review/context/issues.json already has open, even under another title.
@@ -1602,7 +1570,6 @@ jobs:
       - env:
           EVENT: ${{ github.event_name }}
           REVIEW: ${{ needs.lint.outputs.review }}
-          PRIVATE: ${{ needs.lint.outputs.private }}
           BEDROCK: ${{ needs.lint.outputs.bedrock }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
           INTEGRATION: ${{ needs.integration.result }}
@@ -1610,11 +1577,6 @@ jobs:
           if [ "$EVENT" = merge_group ]; then
             echo "merge queue: reviewed on the pull request"
             exit 0
-          fi
-          if [ "$PRIVATE" = true ]; then
-            echo "bot review skipped: private-fix; reviewed privately"
-            test "$INTEGRATION" = success
-            exit
           fi
           if [ "$REVIEW" = true ] && [ "$BEDROCK" != true ]; then
             if [ "$FORK" = true ]; then

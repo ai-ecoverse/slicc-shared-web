@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fetchStub, job, steps } from './pipeline-steps.mjs';
+import { job, steps } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const text = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
@@ -66,13 +66,7 @@ function gate({ input = '', sender, author = 'renovate[bot]', branch, groups = '
     AUTHOR: author,
     SENDER: sender,
     RENOVATE_GROUPS: groups,
-    LABELS: '[]',
-    PR: '7',
-    GH_TOKEN: 'token',
   };
-  const dir = mkdtempSync(join(tmpdir(), 'slicc-renovate-bots-api-'));
-  dirs.push(dir);
-  Object.assign(env, fetchStub(dir, [{ body: [] }]).env);
   for (const [key, value] of Object.entries(step.env))
     if (value.includes('steps.bots.outputs')) env[key] = resolve(value, computed.outputs);
   const result = run(step, env);
