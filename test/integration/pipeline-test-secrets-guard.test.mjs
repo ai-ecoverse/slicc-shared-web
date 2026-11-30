@@ -1101,6 +1101,10 @@ test('names the step, the shell or the runner use are refused, printed only when
     'GETCONF_DIR',
     'LOCALDOMAIN',
     'TZDIR',
+    'CI',
+    'SLICC_HEADLESS',
+    'SLICC_NICE',
+    'SLICC_PROFILE',
   ])
     assert.ok(reserved.includes(name), name);
   assert.equal(new Set(reserved).size, reserved.length);
@@ -1144,6 +1148,11 @@ test('names the step, the shell or the runner use are refused, printed only when
     'RESOLV_HOST_CONF',
     'SEGFAULT_SIGNALS',
     'MEMUSAGE_OUTPUT',
+    'NPM_CONFIG_USERCONFIG',
+    'NPM_CONFIG_GLOBALCONFIG',
+    'NPM_CONFIG_AUDIT_LEVEL',
+    'npm_config_userconfig',
+    'Npm_Config_Audit_Level',
   ];
   for (const name of prefixed) assert.ok(!reserved.includes(name), name);
   const ordinary = [
@@ -1153,6 +1162,8 @@ test('names the step, the shell or the runner use are refused, printed only when
     'NODE_AUTH_TOKEN',
     'NODE_ENV',
     'TEXTDOMAIN_KEY',
+    'NPM_TOKEN',
+    'NPM_AUTH_TOKEN',
   ];
   for (const name of ordinary) assert.ok(!reserved.includes(name), name);
   const given = ordinary.map((name) => mark(name));
