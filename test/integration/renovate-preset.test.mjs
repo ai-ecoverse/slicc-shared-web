@@ -44,6 +44,43 @@ test('the slicc-shared-web package and workflow ref update together in one PR', 
   assert.equal(rule?.groupName, 'slicc-shared-web');
 });
 
+function automerge(packageName, updateType) {
+  let result = preset.automerge;
+  for (const rule of preset.packageRules) {
+    if (!('automerge' in rule)) continue;
+    const patterns = rule.matchPackageNames ?? rule.matchDepNames;
+    if (patterns && !patterns.some((pattern) => matchesGlob(packageName, pattern))) continue;
+    if (rule.matchUpdateTypes && !rule.matchUpdateTypes.includes(updateType)) continue;
+    result = rule.automerge;
+  }
+  return result;
+}
+
+test('a major of the shared pipeline is a draft that never automerges, placed after the own-packages rule so it wins', () => {
+  const own = preset.packageRules.findIndex((r) => r.prPriority === 10 && r.matchPackageNames);
+  const index = preset.packageRules.findIndex(
+    (r) => r.automerge === false && names.every((n) => r.matchPackageNames?.includes(n))
+  );
+  assert.ok(own >= 0);
+  assert.ok(index > own, `rule ${index} after own-packages rule ${own}`);
+  const rule = preset.packageRules[index];
+  assert.deepEqual(rule.matchPackageNames, names);
+  assert.deepEqual(rule.matchUpdateTypes, ['major']);
+  assert.equal(rule.draftPR, true);
+  assert.match(
+    rule.description,
+    /reviewed and merged by hand together with the caller's own migration/
+  );
+});
+
+test('shared pipeline majors do not automerge, minors and patches still do', () => {
+  for (const name of names) {
+    assert.equal(automerge(name, 'major'), false, name);
+    for (const updateType of ['minor', 'patch'])
+      assert.equal(automerge(name, updateType), true, `${name} ${updateType}`);
+  }
+});
+
 function postUpdateOptions(upgrade) {
   let result = preset.postUpdateOptions ?? [];
   for (const rule of preset.packageRules) {

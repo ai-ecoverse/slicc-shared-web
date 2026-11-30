@@ -29,8 +29,9 @@ before(async () => {
 
 after(() => dir && rm(dir, { recursive: true, force: true }));
 
-async function resolve(configFile) {
-  const { stdout } = await run(process.execPath, [resolver, dir, repo, configFile], {
+async function resolve(configFile, cases) {
+  const args = [resolver, dir, repo, configFile, ...(cases ? [JSON.stringify(cases)] : [])];
+  const { stdout } = await run(process.execPath, args, {
     maxBuffer: 16 * 1024 * 1024,
   });
   return JSON.parse(stdout.trim().split('\n').at(-1));
@@ -73,4 +74,55 @@ test('a repo that extends the preset is never offered @biomejs/biome 2.6.0 or 2.
     '2.5.14:2.5.15': true,
   };
   assert.deepEqual(await offered(consumer, '@biomejs/biome', Object.keys(cases)), cases);
+});
+
+const pipeline = [
+  {
+    depName: 'ai-ecoverse/slicc-shared-web',
+    manager: 'github-actions',
+    datasource: 'github-tags',
+    depType: 'workflow',
+  },
+  { depName: '@ai-ecoverse/slicc-shared-web' },
+];
+const bumps = pipeline.flatMap((dep) =>
+  ['major', 'minor', 'patch'].map((updateType) => ({ ...dep, updateType }))
+);
+
+test('a major of the shared pipeline, as the workflow ref or the npm package, is a draft that never automerges; minors and patches still automerge', async () => {
+  const consumer = join(dir, 'pipeline-consumer.json');
+  await writeFile(consumer, JSON.stringify({ extends: ['github>ai-ecoverse/slicc-shared-web'] }));
+  const upgrades = await resolve(consumer, bumps);
+  assert.equal(upgrades.length, 6);
+  for (const upgrade of upgrades) {
+    const label = `${upgrade.manager} ${upgrade.depName} ${upgrade.updateType}`;
+    const major = upgrade.updateType === 'major';
+    assert.equal(upgrade.automerge, !major, label);
+    assert.equal(upgrade.draftPR, major, label);
+    assert.equal(upgrade.enabled, !major, label);
+  }
+});
+
+test('a repo that turns shared pipeline majors back on still gets them as drafts it merges by hand', async () => {
+  const consumer = join(dir, 'pipeline-majors-consumer.json');
+  await writeFile(
+    consumer,
+    JSON.stringify({
+      extends: ['github>ai-ecoverse/slicc-shared-web'],
+      packageRules: [
+        {
+          matchPackageNames: ['@ai-ecoverse/slicc-shared-web', 'ai-ecoverse/slicc-shared-web'],
+          matchUpdateTypes: ['major'],
+          enabled: true,
+        },
+      ],
+    })
+  );
+  for (const upgrade of await resolve(consumer, bumps)) {
+    const label = `${upgrade.manager} ${upgrade.depName} ${upgrade.updateType}`;
+    const major = upgrade.updateType === 'major';
+    assert.equal(upgrade.enabled, true, label);
+    assert.equal(upgrade.automerge, !major, label);
+    assert.equal(upgrade.draftPR, major, label);
+  }
 });

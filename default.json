@@ -85,6 +85,13 @@
       "enabled": false
     },
     {
+      "description": "Major versions of the shared pipeline are reviewed and merged by hand together with the caller's own migration: a major can change how the pipeline takes its inputs, such as 3.0.0's deploy and release secrets, so a pin bump alone could break the caller's next release. Its PR, offered to a repo that turns majors back on, is a draft and never automerges. Minors and patches still automerge.",
+      "matchPackageNames": ["@ai-ecoverse/slicc-shared-web", "ai-ecoverse/slicc-shared-web"],
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "draftPR": true
+    },
+    {
       "description": "slicc-shared-web moves as one: the npm package (harness/shard.cjs and the shared tooling) and the pipeline.yml workflow ref belong to the same release, and the pipeline needs the harness at its version or later, so both update in one PR. Both wait an hour after release: Renovate can serve a cached GitHub tag list for several minutes after the tag is pushed while npm already shows the new version, so a group offered at once can move the npm pin without the workflow ref.",
       "matchPackageNames": ["@ai-ecoverse/slicc-shared-web", "ai-ecoverse/slicc-shared-web"],
       "groupName": "slicc-shared-web",
