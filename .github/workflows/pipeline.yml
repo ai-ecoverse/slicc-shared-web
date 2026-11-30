@@ -39,6 +39,9 @@ on:
       deploy-secrets:
         type: string
         default: ''
+      test-secrets:
+        type: string
+        default: ''
       review-browser:
         type: string
         default: npm run --if-present review:browser
@@ -604,6 +607,7 @@ jobs:
           curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/slicc-flaky.mjs" "https://raw.githubusercontent.com/$source/bin/slicc-flaky.mjs"
 
       - name: Integration tests
+        if: github.event_name != 'pull_request' || inputs.test-secrets == '' || github.event.pull_request.head.repo.full_name != github.repository
         env:
           TEST: ${{ inputs.test }}
           GLOB: ${{ inputs.test-glob }}
@@ -617,7 +621,66 @@ jobs:
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
-        run: |
+        run: &integration-tests |
+          if [ -n "${SLICC_TEST_SECRETS_JSON+x}" ]; then
+            if [ ! -f "$0" ]; then
+              unset SLICC_TEST_SECRETS_JSON SLICC_TEST_SECRETS
+              echo "::error title=Test secrets::The step script is not a file, so it can't start again without the secrets object" >&2
+              exit 1
+            fi
+            pairs=()
+            ready=
+            while IFS= read -r -d '' record; do
+              if [ "$record" = ok ]; then
+                ready=1
+              else
+                ready=
+                pairs+=("$record")
+              fi
+            done < <(node --input-type=module <<'EOF'
+          const own = new Set(['github_token', 'AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']);
+          const pattern = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+          const reserved = /^(?:GITHUB_|RUNNER_|ACTIONS_|SLICC_|BASH|LD_|DYLD_)|^(?:PATH|HOME|SHELL|ENV|SHELLOPTS|IFS|PS4|CDPATH|TMPDIR|DISPLAY|NODE_OPTIONS|NODE_PATH|TEST|GLOB|FILES|SHARD|EXTRA_NODE_OPTIONS|STAGING_URL|FLAKY_RETRY|FLAKY|STRICT|SHA|TIMEOUT_MINUTES)$/;
+          const mine = new Set([...own].map((key) => key.toUpperCase()));
+          const tokens = (process.env.SLICC_TEST_SECRETS ?? '').split(/\s+/).filter(Boolean);
+          const errors = tokens.length ? [] : ['test-secrets is set but names no secret'];
+          const names = new Set();
+          for (const [at, token] of tokens.entries()) {
+            const name = token.toUpperCase();
+            if (!pattern.test(token)) errors.push(`name ${at + 1} of test-secrets is not a secret name: letters, digits and _, not starting with a digit, at most 100 characters`);
+            else if (mine.has(name)) errors.push(`${name} is one of the pipeline's own secrets, which never reach the tests`);
+            else if (reserved.test(name)) errors.push(`${name} is a name the step or the runner uses, so it can't be a test secret`);
+            else names.add(name);
+          }
+          let secrets = {};
+          try {
+            secrets = JSON.parse(process.env.SLICC_TEST_SECRETS_JSON ?? '');
+          } catch {
+            errors.push('the secrets object is not JSON');
+          }
+          const records = [];
+          for (const [key, value] of Object.entries(secrets ?? {})) {
+            if (own.has(key) || !names.has(key)) continue;
+            if (typeof value !== 'string' || value.includes('\0')) errors.push(`${key} has a value that can't be an environment variable`);
+            else records.push(`${key}=${value}\0`);
+          }
+          if (errors.length) {
+            for (const error of errors) console.error(`::error title=Test secrets::${error}`);
+            process.exitCode = 1;
+          } else {
+            process.stdout.write(`${records.join('')}ok\0`);
+          }
+          EOF
+            )
+            wait "$!" || ready=
+            unset SLICC_TEST_SECRETS_JSON SLICC_TEST_SECRETS
+            if [ -z "$ready" ]; then
+              echo "::error title=Test secrets::No test secrets were set, so the tests don't run" >&2
+              exit 1
+            fi
+            for pair in "${pairs[@]}"; do export "${pair?}"; done
+            exec "$BASH" --noprofile --norc -eo pipefail "$0"
+          fi
           shard=node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs
           [ -f "$shard" ] || shard=harness/shard.cjs
           if [ ! -f "$shard" ]; then
@@ -649,6 +712,25 @@ jobs:
           else
             bash -eo pipefail -c "$TEST"
           fi
+
+      - name: Integration tests
+        if: github.event_name == 'pull_request' && inputs.test-secrets != '' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          TEST: ${{ inputs.test }}
+          GLOB: ${{ inputs.test-glob }}
+          FILES: ${{ fromJSON(needs.lint.outputs.split)[matrix.shard] }}
+          SHARD: ${{ matrix.shard }}
+          EXTRA_NODE_OPTIONS: ${{ inputs.node-options }}
+          STAGING_URL: ${{ needs.deploy.outputs.url }}
+          SLICC_ARTIFACTS: ${{ inputs.artifacts != '' && format('{0}/artifacts', runner.temp) || '' }}
+          FLAKY_RETRY: ${{ inputs.flaky-retry }}
+          FLAKY: ${{ needs.lint.outputs.flaky }}
+          STRICT: ${{ inputs.strict-tests }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+          SLICC_TEST_SECRETS: ${{ inputs.test-secrets }}
+          SLICC_TEST_SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: *integration-tests
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()

@@ -99,7 +99,7 @@ function compute(expression, context) {
     return value ?? '';
   };
   const js = source.replace(
-    /'((?:[^']|'')*)'|\b(always|cancelled|success|failure)\(\)|\b((?:matrix|steps|env|vars)(?:\.[A-Za-z_][\w-]*)+)|(!=|==)/g,
+    /'((?:[^']|'')*)'|\b(always|cancelled|success|failure)\(\)|\b((?:matrix|steps|env|vars|inputs|github|needs)(?:\.[A-Za-z_][\w-]*)+)|(!=|==)/g,
     (_, string, call, path, op) => {
       if (string !== undefined) return JSON.stringify(string.replace(/''/g, "'"));
       if (call === 'always') return 'true';
