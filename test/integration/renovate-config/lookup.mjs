@@ -39,6 +39,19 @@ const own = JSON.parse(readFileSync(configFile, 'utf8'));
 const { config } = await resolveConfigPresets(own);
 const resolved = mergeChildConfig(getConfig(), config);
 
+async function branched(depConfig, updates, newVersion) {
+  for (const update of updates.filter((u) => u.newVersion === newVersion)) {
+    const merged = mergeChildConfig(depConfig, update);
+    const sourced = await applyPackageRules(merged, 'datasource-merge');
+    const typed = await applyPackageRules(
+      mergeChildConfig(sourced, sourced[sourced.updateType]),
+      'update-type-merge'
+    );
+    if (typed.enabled !== false) return true;
+  }
+  return false;
+}
+
 const result = [];
 for (const [currentValue, newVersion] of cases.map((c) => c.split(':'))) {
   published = [currentValue, newVersion];
@@ -60,7 +73,7 @@ for (const [currentValue, newVersion] of cases.map((c) => c.split(':'))) {
   result.push({
     currentValue,
     newVersion,
-    offered: val.updates.some((update) => update.newVersion === newVersion),
+    offered: await branched(depConfig, val.updates, newVersion),
   });
 }
 process.stdout.write(`${JSON.stringify(result)}\n`);

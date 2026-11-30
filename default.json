@@ -124,13 +124,13 @@
       "allowedVersions": "!/^2\\.6\\.[01]$/"
     },
     {
-      "description": "semantic-release is held below 26 because 26.x pulls beta plugins (@semantic-release/npm 14 beta, a beta core) into the provenance publish path and the lockfile update fails against the npm 12 tarball, so a major bump can break a repo's release on main. The hold stays until a first release on 26 has been verified end to end in one repo, the provenance publish included, and the maintainer agrees to lift it; repos then follow one at a time by deleting this rule, which lifts the hold for every repo that extends the preset at once, so a staged adoption uses a repo-local override instead. A repo that deliberately moves to 26 early, as a rehearsed exception, stays pinned and takes 26.x by hand until the hold is lifted; Renovate will not roll it back.",
+      "description": "semantic-release is held below 26 because 26.x pulls beta plugins (@semantic-release/npm 14 beta, a beta core) into the provenance publish path and the lockfile update fails against the npm 12 tarball, so a major bump can break a repo's release on main. The hold stays until a first release on 26 has been verified end to end in one repo, the provenance publish included, and the maintainer agrees to lift it. Deleting the rule lifts the hold for every repo that extends the preset at once; a repo that moves ahead of that does so with a repo-local override or takes 26.x by hand, and Renovate will not roll it back.",
       "matchPackageNames": ["semantic-release"],
       "allowedVersions": "<26"
     },
     {
       "description": "Majors of the semantic-release plugins are held with semantic-release itself, because a plugin major can require semantic-release 26, whose line pulls beta plugins into the provenance publish path. The hold is lifted together with the semantic-release rule, by deleting both once a first release on 26 has been verified end to end in one repo and the maintainer agrees to lift it; minors and patches of the plugins still update.",
-      "matchPackageNames": ["@semantic-release/{/,}**"],
+      "matchPackageNames": ["@semantic-release/**"],
       "matchUpdateTypes": ["major"],
       "enabled": false
     },

@@ -74,3 +74,11 @@ test('a repo that extends the preset is never offered @biomejs/biome 2.6.0 or 2.
   };
   assert.deepEqual(await offered(consumer, '@biomejs/biome', Object.keys(cases)), cases);
 });
+
+test('a repo that extends the preset is never offered a major of a semantic-release plugin, only its minors and patches', async () => {
+  const consumer = join(dir, 'semantic-release-consumer.json');
+  await writeFile(consumer, JSON.stringify({ extends: ['github>ai-ecoverse/slicc-shared-web'] }));
+  const cases = { '12.0.2:13.0.0': false, '12.0.1:12.1.0': true, '12.0.1:12.0.2': true };
+  for (const plugin of ['@semantic-release/npm', '@semantic-release/git'])
+    assert.deepEqual(await offered(consumer, plugin, Object.keys(cases)), cases, plugin);
+});
