@@ -104,15 +104,21 @@ test('every review browser runs the harness extension', () => {
   assert.match(reviewer, /slicc-shared-web\/harness\/extension/);
 });
 
-test('deploy exports none of the secrets the pipeline declares for its own jobs', () => {
+test('deploy reads none of the secrets the pipeline declares for its own jobs, and refuses each as a deploy-secrets name', () => {
   const declared = [
     ...text
       .slice(text.indexOf('    secrets:\n'), text.indexOf('\npermissions:'))
       .matchAll(/^ {6}([A-Z_]+):$/gm),
-  ].map((m) => m[1]);
+  ]
+    .map((m) => m[1])
+    .filter((name) => !name.startsWith('PIPELINE_'));
   assert.ok(declared.includes('CLOUDFLARE_API_TOKEN'), declared.join());
-  const own = /const own = new Set\(\[([^\]]*)\]\)/.exec(jobs().deploy.join('\n'))[1];
-  for (const name of declared) assert.match(own, new RegExp(`'${name}'`), name);
+  const deploy = jobs().deploy.join('\n');
+  const own = /slicc_own="([^"]*)"/.exec(deploy)[1];
+  for (const name of declared) {
+    assert.doesNotMatch(deploy, new RegExp(`secrets\\.${name}\\b`), name);
+    assert.match(own, new RegExp(` ${name} `), name);
+  }
 });
 
 test('a review gets review-timeout-minutes and review-screenshots, 60 and 30 by default', () => {
@@ -260,10 +266,17 @@ test('the Claude reviewer runs Claude Code installed from npm, not from the rate
 test('release gets only the secrets release-secrets names, and attests the attest files after a release', () => {
   const release = jobs().release.join('\n');
   assert.match(release, /permissions:\n(?: {6}[a-z-]+: \w+\n)* {6}attestations: write/);
-  const own = /const own = new Set\(\[([^\]]*)\]\)/.exec(release)[1];
-  for (const name of ['AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN'])
-    assert.match(own, new RegExp(`'${name}'`));
-  assert.match(release, /if \(!own\.has\(key\) && only\.has\(key\)\)/);
+  const own = /slicc_own="([^"]*)"/.exec(release)[1];
+  for (const name of ['AWS_BEARER_TOKEN_BEDROCK', 'SLICC_ISSUES_TOKEN', 'CLOUDFLARE_API_TOKEN']) {
+    assert.match(own, new RegExp(` ${name} `));
+    assert.doesNotMatch(release, new RegExp(`secrets\\.${name}\\b`), name);
+  }
+  const read = [...release.matchAll(/secrets\.(\w+)/g)].map((m) => m[1]);
+  assert.deepEqual(
+    read,
+    [1, 2].flatMap(() => Array.from({ length: 8 }, (_, at) => `PIPELINE_RELEASE_SECRET_${at + 1}`))
+  );
+  assert.doesNotMatch(release, /GITHUB_ENV/);
   assert.match(
     release,
     /if: \$\{\{ !cancelled\(\) && inputs\.attest != '' && steps\.released\.outputs\.tag != '' \}\}\n {8}uses: actions\/attest-build-provenance@\w+\n {8}with:\n {10}subject-path: \$\{\{ inputs\.attest \}\}/
@@ -437,12 +450,13 @@ test('the split weighs each file by its own wall time when shard.cjs recorded on
 
 test('deploy runs pull request code, so it gets no secret unless deploy-secrets names it', () => {
   const deploy = jobs().deploy.join('\n');
-  assert.match(
-    deploy,
-    /- name: Secrets as environment variables\n {8}if: inputs\.deploy-secrets != ''/
+  const read = [...deploy.matchAll(/secrets\.(\w+)/g)].map((m) => m[1]);
+  assert.deepEqual(
+    read,
+    Array.from({ length: 8 }, (_, at) => `PIPELINE_DEPLOY_SECRET_${at + 1}`)
   );
-  assert.match(deploy, /if \(!own\.has\(key\) && only\.has\(key\)\)/);
-  assert.doesNotMatch(deploy, /only\.size === 0/);
+  assert.match(deploy, /SLICC_PIPELINE_SECRETS: \$\{\{ inputs\.deploy-secrets \}\}/);
+  assert.doesNotMatch(deploy, /toJSON\(secrets\)|GITHUB_ENV/);
 });
 
 test('this repo releases through its own pipeline: ci.yml runs it on pushes too, and there is no release.yml', () => {
