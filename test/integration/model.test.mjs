@@ -8,14 +8,17 @@ import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { commitAll, initFixtureRepo } from '@ai-ecoverse/slicc-shared-web/testing';
 import {
+  boundary,
   choose,
   context,
   draw,
   emptyModel,
   main,
+  passes,
   plan,
   predictor,
   readRun,
+  realFailures,
 } from '../../bin/slicc-model.mjs';
 
 const cli = fileURLToPath(new URL('../../bin/slicc-model.mjs', import.meta.url));
@@ -395,14 +398,18 @@ test('a download that keeps failing stops the build before it and before an earl
   assert.match(first.output, /^upload=true$/m);
   assert.equal(zipCalls(first.calls, 70), 5);
   assert.deepEqual(first.sleeps, [2000, 4000, 8000, 16000]);
-  assert.equal(zipCalls(first.calls, 80), 0, 'nothing after the failed run is downloaded');
+  assert.equal(
+    zipCalls(first.calls, 80),
+    1,
+    'the next run is only tried, to tell one bad artifact from an outage'
+  );
   assert.equal(first.model.through, '2026-11-29T10:00:00Z', 'run 3 waits for its rerun, run 7');
   assert.equal(first.model.week.length, 3);
   assert.equal(first.model.pending, true);
   assert.equal(first.model.complete, null);
   assert.match(
     first.stdout,
-    /::warning title=Test model::took 3 of 6 runs, through 2026-11-29T10:00:00Z, and stopped: GET repos\/o\/r\/actions\/artifacts\/70\/zip: 503 after 5 tries; the next push to main resumes there/
+    /::warning title=Test model::took 3 of 6 runs, through 2026-11-29T10:00:00Z, and stopped: GET repos\/o\/r\/actions\/artifacts\/70\/zip: 503 after 5 tries; artifact 70 of run 7 alone failed \(1 of 3 builds\); the next push to main resumes there/
   );
   const resumed = { ...history(), ...stored(99, NOW, first.model) };
   resumed[ZIP(70)] = healthy;
@@ -414,9 +421,142 @@ test('a download that keeps failing stops the build before it and before an earl
   assert.deepEqual(second.model, clean.model, 'the resumed model is the one a single build makes');
   const none = history();
   none[ZIP(60)] = { http: 500 };
+  none[ZIP(90)] = { http: 500 };
   const empty = cliRun(dir, 'build', none, quiet);
   assert.doesNotMatch(empty.output, /upload=true/);
   assert.match(empty.stdout, /::warning title=Test model::took 0 of 6 runs/);
+});
+
+test('the batch boundary is a fixed point: holding a run back also holds back the earlier runs of every commit it defers, timestamp ties included', () => {
+  const art = (sha, hour, id = hour) => ({
+    id,
+    created_at: `2026-11-30T${String(hour).padStart(2, '0')}:00:00Z`,
+    workflow_run: { head_sha: sha },
+  });
+  const interleaved = [art('b', 1), art('a', 2), art('b', 3), art('a', 4)];
+  assert.equal(boundary(interleaved, 3), 0, 'B, A, B, A stopped at the last A holds back both');
+  assert.equal(boundary(interleaved, 4), 4);
+  const tied = [art('b', 1), art('x', 2), art('b', 3, 30), art('y', 3, 31)];
+  assert.equal(boundary(tied, 3), 0, 'a tie defers B, so the earlier B waits too');
+  assert.equal(boundary([art('a', 1), art('b', 2), art('c', 9)], 2), 2);
+  const rows = {
+    b: [
+      [junit([['real', 'r1', 'fail']]), junit([['real', 'r1', 'pass']])],
+      [junit([['real', 'r2', 'pass']]), junit([['real', 'r2', 'pass']])],
+    ],
+  };
+  const locate = (path) => path.slice(ROOT.length + 1);
+  const runOf = (artifact, xml) =>
+    readRun(
+      [['0.xml', xml]],
+      { sha: artifact.workflow_run.head_sha, created: artifact.created_at },
+      locate
+    );
+  const runs = [
+    runOf(interleaved[0], rows.b[0][0]),
+    runOf(interleaved[1], rows.b[1][0]),
+    runOf(interleaved[2], rows.b[0][1]),
+    runOf(interleaved[3], rows.b[1][1]),
+  ];
+  const real = (kept) => {
+    const passed = passes(kept);
+    return kept.map((run) => realFailures(run, passed, []).size);
+  };
+  assert.deepEqual(real(runs), [0, 0, 0, 0], 'uninterrupted, B’s rerun clears its failure');
+  assert.deepEqual(real(runs.slice(0, boundary(interleaved, 3))), []);
+});
+
+const stuckEnv = (hours) => ({
+  ...quiet,
+  NOW: new Date(Date.parse(NOW) + hours * 3600000).toISOString(),
+});
+
+function rebuild(dir, previous, hours, change = () => {}) {
+  const fixture = { ...history(), ...(previous ? stored(99, NOW, previous) : {}) };
+  change(fixture);
+  return cliRun(dir, 'build', fixture, stuckEnv(hours));
+}
+
+test('an artifact that alone keeps failing is passed over, with a warning, only after it stopped three builds at least a day apart while a later one downloaded', () => {
+  const { dir } = repo(tracked);
+  const broken = (fixture) => {
+    fixture[ZIP(70)] = { http: 500 };
+  };
+  const first = rebuild(dir, undefined, 0, broken);
+  assert.equal(
+    zipCalls(first.calls, 80),
+    1,
+    'the next artifact is tried to tell one bad artifact from an outage'
+  );
+  assert.deepEqual(first.model.stuck, { id: 70, count: 1, since: NOW, at: NOW });
+  assert.equal(first.model.through, '2026-11-29T10:00:00Z');
+  assert.match(first.stdout, /artifact 70 of run 7 alone failed \(1 of 3 builds\)/);
+  const sameDay = rebuild(dir, first.model, 6, broken);
+  assert.match(
+    sameDay.stdout,
+    /alone failed \(1 of 3 builds\)/,
+    'a second stop on the same day does not count'
+  );
+  assert.doesNotMatch(sameDay.output, /upload=true/);
+  const nextDay = rebuild(dir, first.model, 24, broken);
+  assert.equal(nextDay.model.stuck.count, 2);
+  assert.equal(nextDay.model.pending, true);
+  const third = rebuild(dir, nextDay.model, 48, broken);
+  assert.match(
+    third.stdout,
+    /::warning title=Test model::passed over artifact 70 of run 7: its download failed on 3 builds since 2026-12-01T12:00:00.000Z while later ones downloaded \(GET repos\/o\/r\/actions\/artifacts\/70\/zip: 500 after 5 tries\)/
+  );
+  assert.equal(third.model.stuck, null);
+  assert.equal(third.model.pending, false);
+  assert.ok(third.model.tests[`${T('real')}\u0000p1`], 'the runs after it are taken');
+  assert.match(third.stdout, /\(1 runs gone\)/);
+});
+
+test('an outage, a rate limit, the budget or a recovery never moves a stuck artifact closer to being passed over', () => {
+  const { dir } = repo(tracked);
+  const outage = (fixture) => {
+    fixture[ZIP(70)] = { http: 500 };
+    fixture[ZIP(80)] = { http: 502 };
+  };
+  let model;
+  for (const hours of [0, 24, 48, 72]) {
+    const built = rebuild(dir, model, hours, outage);
+    model = built.model ?? model;
+    assert.equal(model.stuck ?? null, null, `hour ${hours}`);
+    assert.equal(model.through, '2026-11-29T10:00:00Z');
+  }
+  const seeded = {
+    ...emptyModel(Date.parse(NOW)),
+    through: '2026-11-28T00:00:00Z',
+    pending: true,
+    stuck: { id: 70, count: 2, since: NOW, at: NOW },
+  };
+  const limited = rebuild(dir, seeded, 48, (fixture) => {
+    fixture[ZIP(70)] = { http: 429, headers: { 'x-ratelimit-remaining': '0' } };
+  });
+  assert.deepEqual(limited.model.stuck, seeded.stuck);
+  assert.equal(zipCalls(limited.calls, 80), 0);
+  const budget = rebuild(dir, seeded, 48, (fixture) => {
+    fixture[ZIP(30)].headers = { 'x-ratelimit-limit': '1000', 'x-ratelimit-remaining': '10' };
+  });
+  assert.deepEqual(budget.model.stuck, seeded.stuck);
+  const healed = rebuild(dir, seeded, 48);
+  assert.equal(healed.model.stuck, null);
+  assert.equal(healed.model.pending, false);
+  const forbidden = rebuild(dir, undefined, 0, (fixture) => {
+    for (const key of Object.keys(fixture)) if (key.endsWith('/zip')) fixture[key] = { http: 403 };
+  });
+  assert.doesNotMatch(forbidden.output, /upload=true/, 'a missing permission records nothing');
+  const firstStuck = rebuild(dir, undefined, 0, (fixture) => {
+    fixture[ZIP(60)] = { http: 500 };
+  });
+  assert.match(
+    firstStuck.output,
+    /^upload=true$/m,
+    'the count is kept even when nothing was taken'
+  );
+  assert.deepEqual(firstStuck.model.stuck, { id: 60, count: 1, since: NOW, at: NOW });
+  assert.equal(firstStuck.model.week.length, 0);
 });
 
 test('a run whose artifact is gone (404 or 410) or unreadable is passed over, and the watermark moves past it', () => {
@@ -482,7 +622,7 @@ test('rate limits: an exhausted budget stops at once, retry-after is honoured wi
   assert.equal(zipCalls(refused.calls, 20), 1);
   assert.match(
     refused.stdout,
-    /stopped: GET repos\/o\/r\/actions\/artifacts\/20\/zip: 403; the next/
+    /stopped: GET repos\/o\/r\/actions\/artifacts\/20\/zip: 403; artifact 20 of run 2 alone failed \(1 of 3 builds\); the next/
   );
 
   const budget = history();
