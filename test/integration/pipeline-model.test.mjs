@@ -34,12 +34,12 @@ test('the test model inputs default to building the model only, a 10% sample, a 
     assert.match(readme, new RegExp(`\\| \`${name}\` \\|`), name);
 });
 
-test('lint picks the tests before it splits them, on pull requests and in the merge queue, and hands the pick on as an artifact', () => {
-  const lint = steps('lint');
-  const at = (marker) => lint.findIndex((step) => step.raw.includes(marker));
-  const fetch = lint[at('name: slicc-model')];
-  const pick = lint[at('id: pick')];
-  const upload = lint[at('name: test-pick')];
+test('plan picks the tests before it splits them, on pull requests and in the merge queue, and hands the pick on as an artifact', () => {
+  const plan = steps('plan');
+  const at = (marker) => plan.findIndex((step) => step.raw.includes(marker));
+  const fetch = plan[at('name: slicc-model')];
+  const pick = plan[at('id: pick')];
+  const upload = plan[at('name: test-pick')];
   assert.ok(at('id: shards') < at('name: slicc-model'));
   assert.ok(at('name: slicc-model') < at('id: pick'));
   assert.ok(at('id: pick') < at('name: test-pick'));
@@ -57,7 +57,7 @@ test('lint picks the tests before it splits them, on pull requests and in the me
   assert.equal(pick.env.OUT, '${{ runner.temp }}/pick');
   assert.equal(upload.if, "steps.pick.outcome == 'success'");
   assert.equal(upload.with.path, '${{ runner.temp }}/pick/pick.json');
-  assert.equal(lint[at('id: split')].env.PICK, '${{ runner.temp }}/pick/pick.json');
+  assert.equal(plan[at('id: split')].env.PICK, '${{ runner.temp }}/pick/pick.json');
 });
 
 test('the shards apply the pick only on pull requests in select or prune mode, and the merge queue always runs every test', () => {
@@ -122,6 +122,7 @@ test('the integration verdict names what the model skipped', () => {
     encoding: 'utf8',
     env: {
       ...process.env,
+      LINT: 'success',
       RESULT: 'success',
       WINDOWS: 'off',
       REQUIRE: 'true',

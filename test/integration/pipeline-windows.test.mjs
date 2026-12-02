@@ -40,6 +40,7 @@ function gate(input, result) {
       encoding: 'utf8',
       env: {
         ...process.env,
+        LINT: 'success',
         RESULT: 'success',
         WINDOWS: (input !== '' && result) || 'off',
         REQUIRE: 'true',
@@ -81,7 +82,7 @@ test('the windows job runs windows-test as a PowerShell command that stops at a 
 });
 
 test('integration waits for the windows job and fails unless it passed, or was off', () => {
-  assert.match(job('integration'), /\n {4}needs: \[lint, test, windows\]\n/);
+  assert.match(job('integration'), /\n {4}needs: \[plan, lint, test, windows\]\n/);
   const cases = [
     ['', 'skipped', 0, 'integration: PASS 1 tests in 1 JUnit reports\n'],
     [

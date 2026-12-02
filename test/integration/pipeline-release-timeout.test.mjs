@@ -130,6 +130,7 @@ test('every other job keeps its own timeout', () => {
   const all = jobs();
   const expected = {
     lint: '${{ inputs.timeout-minutes }}',
+    plan: '${{ inputs.timeout-minutes }}',
     deploy: '${{ inputs.timeout-minutes }}',
     test: '${{ inputs.timeout-minutes }}',
     windows: '${{ inputs.timeout-minutes }}',

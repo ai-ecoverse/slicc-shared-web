@@ -14,7 +14,7 @@ after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
-const step = steps('lint').find((entry) => entry.id === 'review');
+const step = steps('plan').find((entry) => entry.id === 'review');
 
 function gate({ event = 'pull_request', ...rest } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'slicc-review-gate-'));
@@ -51,12 +51,13 @@ test('no label skips the bot review anywhere in the pipeline', () => {
   assert.doesNotMatch(step.run, /fetch\(/);
 });
 
-test('lint reads only contents, actions and issues', () => {
-  const header = job('lint').split('\n    steps:')[0];
+test('plan reads only contents, actions and issues, and lint only contents', () => {
+  const header = job('plan').split('\n    steps:')[0];
   assert.match(
     header,
     /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n {6}issues: read$/
   );
+  assert.match(job('lint').split('\n    steps:')[0], /\n {4}permissions:\n {6}contents: read$/);
 });
 
 test('every pull request outside Renovate is reviewed, whatever its labels', () => {
@@ -91,6 +92,7 @@ function check(env) {
       BEDROCK: 'true',
       FORK: 'false',
       INTEGRATION: 'success',
+      LINT: 'success',
       ...env,
     },
   });
@@ -103,8 +105,10 @@ test('the final gate reads no private output', () => {
     'EVENT',
     'FORK',
     'INTEGRATION',
+    'LINT',
     'REVIEW',
   ]);
+  assert.equal(final.env.LINT, '${{ needs.lint.result }}');
 });
 
 test('the final gate passes a pull request without review on integration alone', () => {
@@ -126,13 +130,40 @@ test('the final gate passes the merge queue and needs findings on a reviewed pul
   assert.equal(missing.stdout, 'claude: no findings\ncodex: no findings\n');
 });
 
-test('context, reviewer and post run only when lint says review', () => {
+test('the final gate fails a pull request or a merge group unless lint succeeded, whatever the reviews say', () => {
+  const header = job('review').split('\n    steps:')[0];
+  assert.match(header, /\n {4}needs: \[plan, lint, integration, reviewer\]\n/);
+  assert.match(
+    header,
+    /\n {4}if: \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\) && !cancelled\(\)\n/
+  );
+  for (const LINT of ['failure', 'cancelled', 'skipped', '']) {
+    for (const extra of [{}, { EVENT: 'merge_group' }, { REVIEW: 'true' }]) {
+      const failed = check({ LINT, ...extra });
+      assert.equal(failed.status, 1, `${LINT} ${JSON.stringify(extra)}`);
+      assert.equal(
+        failed.stdout,
+        `::error title=Review::the lint job ended with ${LINT || 'no result'}, so the change can't merge\n`
+      );
+    }
+  }
+  const passed = check({ EVENT: 'merge_group' });
+  assert.equal(passed.status, 0, passed.stdout);
+});
+
+test('the reviewers wait for lint, so a change that fails lint costs no review', () => {
+  const condition = /\n {4}if: (.+)\n/.exec(job('reviewer').split('\n    steps:')[0])?.[1] ?? '';
+  assert.match(condition, /&& needs\.lint\.result == 'success' &&/);
+  assert.match(job('reviewer'), /\n {4}needs: \[plan, lint, test, deploy, context\]\n/);
+});
+
+test('context, reviewer and post run only when plan says review', () => {
   for (const name of ['context', 'reviewer', 'post']) {
     const header = job(name).split('\n    steps:')[0];
     const needs = /\n {4}needs: (.+)\n/.exec(header)?.[1] ?? '';
-    assert.match(needs, /^(lint|\[(?:.*, )?lint(?:, .*)?\])$/, name);
+    assert.match(needs, /^(plan|\[(?:.*, )?plan(?:, .*)?\])$/, name);
     const condition = /\n {4}if: (.+)\n/.exec(header)?.[1] ?? '';
-    assert.match(condition, /needs\.lint\.outputs\.review == '{1,2}true'{1,2}/, name);
+    assert.match(condition, /needs\.plan\.outputs\.review == '{1,2}true'{1,2}/, name);
     assert.doesNotMatch(condition, /\|\|/, name);
   }
 });
