@@ -63,6 +63,9 @@ on:
       review-renovate:
         type: string
         default: ''
+      review-skip-branches:
+        type: string
+        default: probe/**
       renovate-bots:
         type: string
         default: ''
@@ -211,6 +214,7 @@ jobs:
       shards: ${{ steps.split.outputs.shards || steps.shards.outputs.shards }}
       total: ${{ steps.split.outputs.total || steps.shards.outputs.total }}
       review: ${{ steps.review.outputs.review }}
+      skip: ${{ steps.review.outputs.skip }}
       claude-bots: ${{ steps.bots.outputs.claude }}
       codex-bots: ${{ steps.bots.outputs.codex }}
       bedrock: ${{ steps.bedrock.outputs.bedrock }}
@@ -458,16 +462,35 @@ jobs:
           SENDER: ${{ github.event.sender.login }}
           RENOVATE_GROUPS: ${{ inputs.review-renovate }}
           RENOVATE_BOTS: ${{ steps.bots.outputs.bots }}
+          SKIP_BRANCHES: ${{ inputs.review-skip-branches }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          CALLER: ${{ github.workflow_ref }}
+        shell: bash
         run: |
           node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
+          import { readFileSync } from 'node:fs';
           import { matchesGlob } from 'node:path';
-          const { EVENT, BRANCH, AUTHOR, SENDER, RENOVATE_GROUPS, RENOVATE_BOTS } = process.env;
+          const { EVENT, BRANCH, AUTHOR, SENDER, RENOVATE_GROUPS, RENOVATE_BOTS, SKIP_BRANCHES = '', DRAFT = '', CALLER = '', GITHUB_REPOSITORY = '' } = process.env;
           const slug = BRANCH.replace(/^renovate\//, '').replace(/^major-/, '');
           const groups = RENOVATE_GROUPS.split('\n').map((group) => group.trim()).filter(Boolean);
           const senders = ['renovate[bot]', ...RENOVATE_BOTS.split(',').filter(Boolean).map((bot) => `${bot}[bot]`)];
           const renovate = AUTHOR === 'renovate[bot]' && senders.includes(SENDER.toLowerCase()) && BRANCH.startsWith('renovate/');
-          const review = EVENT === 'pull_request' && (!renovate || groups.some((group) => matchesGlob(slug, group)));
+          let review = EVENT === 'pull_request' && (!renovate || groups.some((group) => matchesGlob(slug, group)));
+          const probe = SKIP_BRANCHES.split('\n').map((glob) => glob.trim()).filter(Boolean).find((glob) => matchesGlob(BRANCH, glob));
+          let skip = '';
+          if (review && probe) skip = `no AI review for probe branches: ${BRANCH} matches review-skip-branches (${probe}), so it can't merge; open the change from another branch to get it reviewed`;
+          else if (review && DRAFT === 'true') {
+            const file = CALLER.startsWith(`${GITHUB_REPOSITORY}/`) ? CALLER.slice(GITHUB_REPOSITORY.length + 1).replace(/@.*$/, '') : '';
+            let caller = '';
+            try {
+              caller = file ? readFileSync(file, 'utf8') : '';
+            } catch {}
+            if (/\bready_for_review\b/.test(caller)) skip = 'no AI review while the pull request is a draft: it runs when the pull request is marked ready for review';
+            else console.error(`::warning title=Review::this draft gets its AI review now, since ${file || 'the caller workflow'} doesn't run on ready_for_review; list types: [opened, synchronize, reopened, ready_for_review] under pull_request: to review drafts only once they are ready`);
+          }
+          if (skip) review = false;
           console.log(`review=${review}`);
+          if (skip) console.log(`skip=${skip}`);
           EOF
 
       - id: flaky
@@ -1720,6 +1743,8 @@ jobs:
           LINT: ${{ needs.lint.result }}
           EVENT: ${{ github.event_name }}
           REVIEW: ${{ needs.plan.outputs.review }}
+          SKIP: ${{ needs.plan.outputs.skip }}
+          PLAN: ${{ needs.plan.result }}
           BEDROCK: ${{ needs.plan.outputs.bedrock }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
           INTEGRATION: ${{ needs.integration.result }}
@@ -1731,6 +1756,14 @@ jobs:
           if [ "$EVENT" = merge_group ]; then
             echo "merge queue: reviewed on the pull request"
             exit 0
+          fi
+          if [ "$REVIEW" != true ] && [ "$REVIEW" != false ]; then
+            echo "::error title=Review::plan didn't decide whether this pull request gets a review (plan ${PLAN:-no result}), so the change can't merge"
+            exit 1
+          fi
+          if [ -n "$SKIP" ]; then
+            echo "::error title=Review::$SKIP"
+            exit 1
           fi
           if [ "$REVIEW" = true ] && [ "$BEDROCK" != true ]; then
             if [ "$FORK" = true ]; then
