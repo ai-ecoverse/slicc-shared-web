@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { access, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import process, { arch, argv, env, platform, stderr, stdout } from 'node:process';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const VERSION = '0.27.0';
 const FRAMES = 40;
+const ATTEMPTS = 5;
+const BACKOFF = 1000;
+const TIMEOUT = 30000;
+const BUDGET = 90000;
 const builds = {
   'linux-x64': [
     'x86_64-unknown-linux-gnu',
@@ -34,27 +41,98 @@ function host() {
   return `${platform}-${arch}${musl ? '-musl' : ''}`;
 }
 
-async function stackwalk() {
-  const build = builds[host()];
-  if (!build) throw new Error(`no minidump-stackwalk ${VERSION} build for ${host()}`);
-  const [target, sha256] = build;
-  const dir = join(env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'slicc-minidump', VERSION);
-  const binary = join(dir, `minidump-stackwalk-${target}`, 'minidump-stackwalk');
-  const cached = await access(binary).then(
+const exists = (file) =>
+  access(file).then(
     () => true,
     () => false
   );
-  if (cached) return binary;
-  const name = `minidump-stackwalk-${target}.tar.xz`;
-  const url = `https://github.com/rust-minidump/rust-minidump/releases/download/v${VERSION}/${name}`;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-  const archive = Buffer.from(await response.arrayBuffer());
-  const digest = createHash('sha256').update(archive).digest('hex');
-  if (digest !== sha256) throw new Error(`${url}: sha256 ${digest}, expected ${sha256}`);
+
+const permanent = (status) => status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+
+async function detail(response) {
+  const text = await response.text().catch(() => '');
+  const short = text
+    .replace(/[^ -~]+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  const from = response.redirected ? ` from ${new URL(response.url).host}` : '';
+  return `HTTP ${response.status}${from}${short ? ` (${short})` : ''}`;
+}
+
+function failure(error, ms) {
+  if (error.name === 'TimeoutError') return `timed out after ${ms} ms`;
+  const cause = error.cause?.code ?? error.cause?.message;
+  return cause ? `${error.message} (${cause})` : error.message;
+}
+
+async function attempt(url, fetcher, ms) {
+  try {
+    const response = await fetcher(url, { signal: AbortSignal.timeout(ms) });
+    if (response.ok) return { archive: Buffer.from(await response.arrayBuffer()) };
+    return { last: await detail(response), stop: permanent(response.status) };
+  } catch (error) {
+    return { last: failure(error, ms) };
+  }
+}
+
+export async function download(
+  url,
+  { fetcher = fetch, wait = sleep, attempts = ATTEMPTS, timeout = TIMEOUT, budget = BUDGET } = {}
+) {
+  const deadline = Date.now() + budget;
+  let tries = 0;
+  for (;;) {
+    tries += 1;
+    const ms = Math.max(1, Math.min(timeout, deadline - Date.now()));
+    const { archive, last, stop } = await attempt(url, fetcher, ms);
+    if (archive) return archive;
+    const pause = Math.min(BACKOFF * 2 ** (tries - 1), deadline - Date.now());
+    if (stop || tries >= attempts || pause <= 0) {
+      throw new Error(`${url}: ${last} after ${tries} attempt${tries === 1 ? '' : 's'}`);
+    }
+    await wait(pause);
+  }
+}
+
+async function install(archive, dir, folder) {
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, name), archive);
-  await run('tar', ['-xJf', join(dir, name), '-C', dir]);
+  const staging = await mkdtemp(join(dir, '.download-'));
+  try {
+    await writeFile(join(staging, 'archive.tar.xz'), archive);
+    await run('tar', ['-xJf', join(staging, 'archive.tar.xz'), '-C', staging]);
+    await access(join(staging, folder, 'minidump-stackwalk'));
+    const final = join(dir, folder);
+    const moved = await rename(join(staging, folder), final).then(
+      () => true,
+      () => false
+    );
+    if (!moved && !(await exists(join(final, 'minidump-stackwalk')))) {
+      await rm(final, { recursive: true, force: true });
+      await rename(join(staging, folder), final);
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
+export async function stackwalk({
+  build = builds[host()],
+  cache = join(env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'slicc-minidump', VERSION),
+  url,
+  ...options
+} = {}) {
+  if (!build) throw new Error(`no minidump-stackwalk ${VERSION} build for ${host()}`);
+  const [target, sha256] = build;
+  const folder = `minidump-stackwalk-${target}`;
+  const binary = join(cache, folder, 'minidump-stackwalk');
+  if (await exists(binary)) return binary;
+  const source =
+    url ??
+    `https://github.com/rust-minidump/rust-minidump/releases/download/v${VERSION}/${folder}.tar.xz`;
+  const archive = await download(source, options);
+  const digest = createHash('sha256').update(archive).digest('hex');
+  if (digest !== sha256) throw new Error(`${source}: sha256 ${digest}, expected ${sha256}`);
+  await install(archive, cache, folder);
   return binary;
 }
 
@@ -114,12 +192,9 @@ async function main(files) {
   return 0;
 }
 
-main(argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error) => {
+if (argv[1] && realpathSync(argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(argv.slice(2)).catch((error) => {
     stderr.write(`slicc-minidump: ${error.message}\n`);
-    process.exitCode = 1;
-  }
-);
+    return 1;
+  });
+}
