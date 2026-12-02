@@ -9,7 +9,7 @@ import { job, steps } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const text = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
-const lint = steps('lint');
+const plan = steps('plan');
 const reviewer = steps('reviewer');
 const dirs = [];
 after(() => {
@@ -38,19 +38,19 @@ function run(step, env) {
   return { status: result.status, stdout: result.stdout, outputs };
 }
 
-const bots = (input) => run(named(lint, 'bots'), { BOTS: input });
+const bots = (input) => run(named(plan, 'bots'), { BOTS: input });
 
-const lintOutputs = Object.fromEntries(
-  [...job('lint').matchAll(/^ {6}([\w-]+): (\$\{\{ .+ \}\})$/gm)].map(([, key, value]) => [
+const planOutputs = Object.fromEntries(
+  [...job('plan').matchAll(/^ {6}([\w-]+): (\$\{\{ .+ \}\})$/gm)].map(([, key, value]) => [
     key,
     value,
   ])
 );
 
 function resolve(expression, computed) {
-  const fromLint = /^\$\{\{ needs\.lint\.outputs\.([\w-]+) \}\}$/.exec(expression);
-  const inner = fromLint ? lintOutputs[fromLint[1]] : expression;
-  assert.ok(inner, `${expression} names no lint output`);
+  const fromPlan = /^\$\{\{ needs\.plan\.outputs\.([\w-]+) \}\}$/.exec(expression);
+  const inner = fromPlan ? planOutputs[fromPlan[1]] : expression;
+  assert.ok(inner, `${expression} names no plan output`);
   const fromStep = /^\$\{\{ steps\.bots\.outputs\.(\w+) \}\}$/.exec(inner);
   assert.ok(fromStep, `${expression} does not come from the bots step`);
   return computed[fromStep[1]];
@@ -59,7 +59,7 @@ function resolve(expression, computed) {
 function gate({ input = '', sender, author = 'renovate[bot]', branch, groups = '' }) {
   const computed = bots(input);
   assert.equal(computed.status, 0, computed.stdout);
-  const step = named(lint, 'review');
+  const step = named(plan, 'review');
   const env = {
     EVENT: 'pull_request',
     BRANCH: branch,

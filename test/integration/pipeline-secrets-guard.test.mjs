@@ -309,7 +309,7 @@ test("the pipeline's own secrets are read only by the steps that use them", () =
       if (own.includes(name)) readers[name] = [...new Set([...(readers[name] ?? []), key])];
   assert.deepEqual(readers, {
     AWS_BEARER_TOKEN_BEDROCK: [
-      'lint › bedrock',
+      'plan › bedrock',
       'reviewer › claude',
       'reviewer › claude-retry',
       'reviewer › codex',
@@ -319,26 +319,28 @@ test("the pipeline's own secrets are read only by the steps that use them", () =
     SLICC_ISSUES_TOKEN: ["post › node --input-type=module <<'EOF'"],
   });
   assert.equal(
-    byKey('lint › bedrock').env.BEDROCK,
+    byKey('plan › bedrock').env.BEDROCK,
     "${{ secrets.AWS_BEARER_TOKEN_BEDROCK != '' }}"
   );
-  assert.equal(byKey('lint › bedrock').run, 'echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"');
+  assert.equal(byKey('plan › bedrock').run, 'echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"');
 });
 
 const classes = {
-  'lint › bedrock': 'pipeline',
   'lint › actions/checkout': 'pipeline',
   'lint › actions/setup-node': 'pipeline',
   'lint › npm ci': 'pr',
   'lint › Lint': 'pr',
-  'lint › shards': 'pipeline',
-  'lint › slicc-model': 'pipeline',
-  'lint › pick': 'pipeline',
-  'lint › actions/upload-artifact': 'pipeline',
-  'lint › split': 'pipeline',
-  'lint › bots': 'pipeline',
-  'lint › review': 'pipeline',
-  'lint › flaky': 'pipeline',
+  'plan › bedrock': 'pipeline',
+  'plan › actions/checkout': 'pipeline',
+  'plan › actions/setup-node': 'pipeline',
+  'plan › shards': 'pipeline',
+  'plan › slicc-model': 'pipeline',
+  'plan › pick': 'pipeline',
+  'plan › actions/upload-artifact': 'pipeline',
+  'plan › split': 'pipeline',
+  'plan › bots': 'pipeline',
+  'plan › review': 'pipeline',
+  'plan › flaky': 'pipeline',
   'deploy › actions/checkout': 'pipeline',
   'deploy › actions/setup-node': 'pipeline',
   'deploy › npm ci': 'pr',
@@ -407,7 +409,7 @@ const classes = {
   "post › node --input-type=module <<'EOF'": 'pipeline',
   'review › actions/download-artifact': 'pipeline',
   'review › actions/download-artifact #2': 'pipeline',
-  'review › if [ "$EVENT" = merge_group ]; then': 'pipeline',
+  'review › if [ "$LINT" != success ]; then': 'pipeline',
   'release › actions/checkout': 'pipeline',
   'release › actions/setup-node': 'pipeline',
   'release › npm ci': 'pr',
@@ -471,7 +473,11 @@ test('no step that reads a secret follows a step that runs pull request or calle
     late.push(key);
   }
   assert.deepEqual(late, reviewAgents);
-  assert.equal(keyed.find((entry) => entry.job === 'lint').key, 'lint › bedrock');
+  assert.equal(keyed.find((entry) => entry.job === 'plan').key, 'plan › bedrock');
+  assert.deepEqual(
+    keyed.filter((entry) => entry.job === 'plan' && classes[entry.key] === 'pr'),
+    []
+  );
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
   assert.match(
     readme,

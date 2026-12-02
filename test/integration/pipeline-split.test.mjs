@@ -103,7 +103,7 @@ function api({ queued = [], pulls = [], timings = [], perRun = {}, zips = {} }) 
   return fixture;
 }
 
-function split(fixture, total = 2, pick = undefined) {
+function split(fixture, total = 2, pick = undefined, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'slicc-split-'));
   dirs.push(dir);
   mkdirSync(join(dir, 'test/integration'), { recursive: true });
@@ -113,7 +113,7 @@ function split(fixture, total = 2, pick = undefined) {
   writeFileSync(join(dir, 'mock.mjs'), mock);
   writeFileSync(join(dir, 'output'), '');
   if (pick) writeFileSync(join(dir, 'pick.json'), JSON.stringify(pick));
-  const step = steps(job('lint')).find((s) => s.includes('id: split'));
+  const step = steps(job('plan')).find((s) => s.includes('id: split'));
   const lines = step.split('\n');
   const script = lines
     .slice(lines.findIndex((line) => /^ {8}run: \|$/.test(line)) + 1)
@@ -136,6 +136,9 @@ function split(fixture, total = 2, pick = undefined) {
       GITHUB_OUTPUT: join(dir, 'output'),
       RUNNER_TEMP: dir,
       PICK: join(dir, 'pick.json'),
+      TARGET: '0',
+      MAX: '20',
+      ...extra,
     },
   });
   assert.equal(result.status, 0, result.stderr);
@@ -159,6 +162,8 @@ function split(fixture, total = 2, pick = undefined) {
     ),
     stderr: result.stderr,
     calls,
+    total: out.total,
+    matrix: out.shards,
   };
 }
 
@@ -360,7 +365,7 @@ test('when the API fails, every file counts the same and the split still comes o
   assert.match(stderr, /timings for 0 of 4 files, 0 by wall time, the most each took in 0 runs\n/);
 });
 
-test('integration uploads the run timings as one artifact, and lint reads earlier runs through the API', () => {
+test('integration uploads the run timings as one artifact, and plan reads earlier runs through the API', () => {
   const upload = steps(job('integration')).find((step) => step.includes('name: timings'));
   assert.match(
     upload,
@@ -370,9 +375,9 @@ test('integration uploads the run timings as one artifact, and lint reads earlie
   assert.ok(
     job('integration').indexOf('name: timings') < job('integration').indexOf('integration: FAIL')
   );
-  assert.doesNotMatch(job('lint'), /action-download-artifact/);
-  assert.match(job('lint'), /GH_TOKEN: \$\{\{ github\.token \}\}\n/);
-  assert.match(job('lint'), /permissions:\n {6}contents: read\n {6}actions: read\n/);
+  assert.doesNotMatch(job('plan'), /action-download-artifact/);
+  assert.match(job('plan'), /GH_TOKEN: \$\{\{ github\.token \}\}\n/);
+  assert.match(job('plan'), /permissions:\n {6}contents: read\n {6}actions: read\n/);
 });
 
 test('the test model leaves out the files it skips whole and weighs the rest by the share of their time it keeps', () => {
@@ -410,4 +415,92 @@ test('the test model leaves out the files it skips whole and weighs the rest by 
   );
   const plain = split(fixture);
   assert.deepEqual(plain.files, ['a', 'b', 'c', 'd']);
+});
+
+const concurrent = () =>
+  api({
+    queued: [run(3, 'merge_group')],
+    timings: [artifact(30, 'timings', 3)],
+    zips: {
+      30: [
+        [
+          'junit-0/0-1.times',
+          times([
+            ['a', 60],
+            ['b', 60],
+            ['c', 60],
+          ]),
+        ],
+        [
+          'junit-0/0.xml',
+          '<testsuites>\n<testcase name="x" file="/w/test/integration/a.test.mjs" time="59"/>\n<testcase name="x" file="/w/test/integration/b.test.mjs" time="59"/>\n<testcase name="x" file="/w/test/integration/c.test.mjs" time="59"/>\n<!-- duration_ms 60000 -->\n</testsuites>',
+        ],
+        ['junit-1/1-1.times', times([['d', 50]])],
+        [
+          'junit-1/1.xml',
+          '<testsuites>\n<testcase name="x" file="/w/test/integration/d.test.mjs" time="49"/>\n<!-- duration_ms 50000 -->\n</testsuites>',
+        ],
+      ],
+    },
+  });
+
+test('each file counts its share of its node --test run, so files that ran side by side are not counted once each', () => {
+  const { shards, stderr, total, matrix } = split(concurrent());
+  assert.deepEqual(shards, [['d'], ['a', 'b', 'c']]);
+  assert.match(stderr, /shard 0: 1 files, ~50 s\nshard 1: 3 files, ~60 s\n/);
+  assert.match(
+    stderr,
+    /timings for 4 of 4 files, 4 by wall time, the most each took in 1 runs \(merge_group 3\)\n2 of 2 node --test reports named their duration, so each of their files counts its share of it\n/
+  );
+  assert.equal(total, 2);
+  assert.deepEqual(matrix, [0, 1]);
+});
+
+test('shard-target-minutes takes the shard count from the predicted time, up to max-shards and the number of files', () => {
+  const cases = [
+    [{ TARGET: '1' }, 2, /shard-target-minutes 1: ~110 s of tests, so 2 shards\n/],
+    [{ TARGET: '2' }, 1, /shard-target-minutes 2: ~110 s of tests, so 1 shards\n/],
+    [{ TARGET: '0.5' }, 4, /shard-target-minutes 0\.5: ~110 s of tests, so 4 shards\n/],
+    [{ TARGET: '0.5', MAX: '3' }, 3, /so 3 shards, capped at 3 by max-shards 3\n/],
+    [{ TARGET: '0.25' }, 4, /so 4 shards, capped at 4 by max-shards 20\n/],
+    [{ TARGET: '0' }, 7, /^(?![\s\S]*shard-target-minutes)/],
+  ];
+  for (const [extra, count, log] of cases) {
+    const { shards, stderr, total, matrix } = split(concurrent(), 7, undefined, extra);
+    assert.equal(total, count, JSON.stringify(extra));
+    assert.deepEqual(matrix, [...Array(count).keys()]);
+    assert.equal(shards.length, count);
+    assert.deepEqual(shards.flat().sort(), ['a', 'b', 'c', 'd']);
+    assert.match(stderr, log, JSON.stringify(extra));
+  }
+  const slow = split(concurrent(), 2, undefined, { TARGET: '0.9' });
+  assert.match(
+    slow.stderr,
+    /\n3 files took over 0\.9 minutes in every run, so no shard count brings their shard under it: test\/integration\/a\.test\.mjs, test\/integration\/b\.test\.mjs, test\/integration\/c\.test\.mjs\n/
+  );
+});
+
+test('shard-target-minutes keeps shards until a run has timings', () => {
+  const fixture = api({ queued: [run(3, 'merge_group')], timings: [artifact(30, 'timings', 3)] });
+  const { total, stderr } = split(fixture, 3, undefined, { TARGET: '1' });
+  assert.equal(total, 3);
+  assert.match(stderr, /shard-target-minutes 1: no timings yet, so 3 shards from shards\n/);
+});
+
+test('the shard count and the split come from plan, and a fixed shards still sets the count', () => {
+  const plan = job('plan');
+  assert.match(
+    plan,
+    /\n {6}shards: \$\{\{ steps\.split\.outputs\.shards \|\| steps\.shards\.outputs\.shards \}\}\n/
+  );
+  assert.match(
+    plan,
+    /TARGET: \$\{\{ inputs\.shard-target-minutes \}\}\n {10}MAX: \$\{\{ inputs\.max-shards \}\}\n/
+  );
+  assert.match(
+    text,
+    /\n {6}shard-target-minutes:\n {8}type: number\n {8}default: 0\n {6}max-shards:\n {8}type: number\n {8}default: 20\n/
+  );
+  const { total } = split(concurrent(), 3);
+  assert.equal(total, 3);
 });

@@ -174,13 +174,13 @@ function fixture(files) {
   return dir;
 }
 
-async function lint(dir, { event = 'pull_request' } = {}) {
+async function plan(dir, { event = 'pull_request' } = {}) {
   const head = await sh('git rev-parse HEAD', dir, base());
   const sha = head.out.trim();
   await sh('git remote add origin "$PWD"', dir, base());
   const output = join(dir, 'tmp/output');
   writeFileSync(output, '');
-  const run = await sh(step('lint', 'id: flaky'), dir, {
+  const run = await sh(step('plan', 'id: flaky'), dir, {
     ...base(),
     GH_TOKEN: 'token',
     GITHUB_API_URL: url(),
@@ -242,6 +242,7 @@ async function integration(dir, { flaky = '', sha = 'cafe' } = {}) {
   assert.equal(verdict.status, 0, verdict.out);
   return sh(step('integration', 'RESULT'), work, {
     ...env,
+    LINT: 'success',
     RESULT: 'success',
     WINDOWS: 'off',
     REQUIRE: 'true',
@@ -281,7 +282,7 @@ const posted = (state, method, path) =>
 test('a first flip of an unknown, non-strict test stays red and is filed as new', async () => {
   const dir = fixture({ flip: 'flip', steady: 'steady' });
   const state = github();
-  const { flaky, sha } = await lint(dir);
+  const { flaky, sha } = await plan(dir);
   const run = await shard(dir, { flaky, sha });
   assert.equal(run.status, 1, run.out);
   assert.match(run.out, /flaky: shard 0: rerunning test\/integration\/flip\.test\.mjs/);
@@ -320,7 +321,7 @@ test('the same flip passes when an open issue knows the test from another commit
       },
     ],
   });
-  const { flaky, sha, log } = await lint(dir);
+  const { flaky, sha, log } = await plan(dir);
   const run = await shard(dir, { flaky, sha });
   assert.equal(run.status, 0, `${flaky}\n${log}`);
   assert.match(run.out, /flaky: shard 0: PASS, 1 known flake passed on retry \(#7\)/);
@@ -365,7 +366,7 @@ test('a flip of a test the PR changes stays red and files no issue', async () =>
   const state = github({
     issues: [{ number: 5, body: `Key: \`${marker}\``, labels: [{ name: 'flaky-test' }] }],
   });
-  const { flaky, sha } = await lint(dir);
+  const { flaky, sha } = await plan(dir);
   assert.deepEqual(JSON.parse(flaky).changed, ['test/integration/flip.test.mjs']);
   const run = await shard(dir, { flaky, sha });
   assert.equal(run.status, 1, run.out);
@@ -427,10 +428,10 @@ test('flaky-retry defaults to 0, which runs the tests once as before', async () 
   assert.ok(!existsSync(join(dir, 'tmp/slicc-flaky')));
 });
 
-test("when lint can't read the issues, every flip stays red", async () => {
+test("when plan can't read the issues, every flip stays red", async () => {
   const dir = fixture({ flip: 'flip', steady: 'steady' });
   github({ refuse: true });
-  const { flaky, log, sha } = await lint(dir);
+  const { flaky, log, sha } = await plan(dir);
   assert.equal(flaky, '');
   assert.match(
     log,

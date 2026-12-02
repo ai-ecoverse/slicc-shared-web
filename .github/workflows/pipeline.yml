@@ -12,6 +12,9 @@ on:
       runs-on:
         type: string
         default: cloud-run-job
+      light-runs-on:
+        type: string
+        default: ubuntu-latest
       timeout-minutes:
         type: number
         default: 20
@@ -36,6 +39,12 @@ on:
       shards:
         type: number
         default: 4
+      shard-target-minutes:
+        type: number
+        default: 0
+      max-shards:
+        type: number
+        default: 20
       deploy:
         type: string
         default: ''
@@ -178,9 +187,29 @@ jobs:
   lint:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint
+        env:
+          LINT: ${{ inputs.lint }}
+        run: bash -eo pipefail -c "$LINT"
+
+  plan:
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     outputs:
-      shards: ${{ steps.shards.outputs.shards }}
-      total: ${{ steps.shards.outputs.total }}
+      shards: ${{ steps.split.outputs.shards || steps.shards.outputs.shards }}
+      total: ${{ steps.split.outputs.total || steps.shards.outputs.total }}
       review: ${{ steps.review.outputs.review }}
       claude-bots: ${{ steps.bots.outputs.claude }}
       codex-bots: ${{ steps.bots.outputs.codex }}
@@ -203,14 +232,6 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
-
-      - run: npm ci
-
-      - name: Lint
-        env:
-          LINT: ${{ inputs.lint }}
-        run: bash -eo pipefail -c "$LINT"
 
       - id: shards
         env:
@@ -260,13 +281,15 @@ jobs:
         env:
           GLOB: ${{ inputs.test-glob }}
           TOTAL: ${{ steps.shards.outputs.total }}
+          TARGET: ${{ inputs.shard-target-minutes }}
+          MAX: ${{ inputs.max-shards }}
           GH_TOKEN: ${{ github.token }}
           PICK: ${{ runner.temp }}/pick/pick.json
         run: |
           node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
           import { globSync, readFileSync } from 'node:fs';
           import { inflateRawSync } from 'node:zlib';
-          const { GLOB, TOTAL, GH_TOKEN, PICK, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
+          const { GLOB, TOTAL, TARGET, MAX, GH_TOKEN, PICK, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
           const RUNS = 10;
           const pick = (() => {
             try {
@@ -318,42 +341,77 @@ jobs:
             }
             for (const { artifacts, ...run } of chosen) {
               const entries = [];
-              for (const artifact of artifacts) entries.push(...unzip(await get(`repos/${repo}/actions/artifacts/${artifact.id}/zip`)));
+              for (const artifact of artifacts) entries.push(...unzip(await get(`repos/${repo}/actions/artifacts/${artifact.id}/zip`)).map(([name, text]) => [artifact.name === 'timings' ? name : `${artifact.name}/${name}`, text]));
               runs.push({ ...run, entries });
             }
           } catch (error) {
             console.error(`::warning title=Split::timings of earlier runs, stopped at ${error.message}`);
           }
           const samples = new Map();
+          const alone = new Map();
           const walled = new Set();
+          let reports = 0;
+          let scaled = 0;
           for (const { entries } of runs) {
-            const seconds = new Map();
-            const walls = new Map();
+            const calls = [];
+            const walls = [];
             for (const [name, text] of entries) {
               if (name.endsWith('.retry.xml')) continue;
+              const dir = name.slice(0, name.lastIndexOf('/') + 1);
+              const seconds = new Map();
               if (name.endsWith('.xml')) {
                 for (const [, attrs] of text.matchAll(/<testcase\b((?:[^"'>]|"[^"]*"|'[^']*')*?)\/?>/g)) {
                   const path = /\bfile="([^"]*)"/.exec(attrs)?.[1] ?? '';
-                  const file = files.find((candidate) => path === candidate || path.endsWith(`/${candidate}`));
-                  if (file) seconds.set(file, (seconds.get(file) ?? 0) + Number(/\btime="([^"]*)"/.exec(attrs)?.[1] ?? 0));
+                  const file = files.find((candidate) => path === candidate || path.endsWith(`/${candidate}`)) ?? path;
+                  seconds.set(file, (seconds.get(file) ?? 0) + Number(/\btime="([^"]*)"/.exec(attrs)?.[1] ?? 0));
                 }
+                calls.push({ dir, seconds, duration: Number(/<!-- duration_ms ([0-9.]+) -->/.exec(text)?.[1] ?? 0) / 1000 });
               } else {
                 for (const line of text.split('\n').filter(Boolean)) {
                   const { file, ms } = JSON.parse(line);
-                  if (files.includes(file)) walls.set(file, (walls.get(file) ?? 0) + ms / 1000);
+                  seconds.set(file, (seconds.get(file) ?? 0) + ms / 1000);
                 }
+                walls.push({ dir, seconds });
               }
             }
-            for (const [file, wall] of walls) seconds.set(file, wall);
-            for (const [file, time] of seconds) samples.set(file, [...(samples.get(file) ?? []), time]);
-            for (const file of walls.keys()) walled.add(file);
+            for (const wall of walls) {
+              const call = calls.find((other) => other.dir === wall.dir && !other.walled && [...wall.seconds.keys()].some((file) => other.seconds.has(file)));
+              if (call) Object.assign(call, { seconds: wall.seconds, walled: true });
+              else calls.push({ ...wall, duration: 0, walled: true });
+            }
+            const run = new Map();
+            for (const { seconds, duration, walled: byWall } of calls) {
+              const sum = [...seconds.values()].reduce((a, b) => a + b, 0);
+              const share = duration > 0 && sum > 0;
+              const scale = share ? duration / sum : 1;
+              reports += 1;
+              if (share) scaled += 1;
+              for (const [file, time] of seconds) {
+                if (!files.includes(file)) continue;
+                run.set(file, (run.get(file) ?? 0) + time * scale);
+                alone.set(file, Math.min(alone.get(file) ?? Infinity, time));
+                if (byWall) walled.add(file);
+              }
+            }
+            for (const [file, time] of run) samples.set(file, [...(samples.get(file) ?? []), time]);
           }
           const weights = new Map([...samples].map(([file, times]) => [file, Math.max(...times)]));
           const swings = new Set([...samples].filter(([file, times]) => weights.get(file) > 2 * times.sort((a, b) => a - b)[(times.length - 1) >> 1]).map(([file]) => file));
           const known = [...weights.values()];
           const guess = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
           const weight = (file) => (weights.get(file) ?? guess) * (pick.share?.[file] ?? 1);
-          const shards = Array.from({ length: Number(TOTAL) }, () => ({ load: 0, swings: 0, files: [] }));
+          const target = Number(TARGET) * 60;
+          let total = Number(TOTAL);
+          if (target > 0 && weights.size === 0) console.error(`shard-target-minutes ${TARGET}: no timings yet, so ${total} shards from shards`);
+          else if (target > 0) {
+            const sum = files.reduce((all, file) => all + weight(file), 0);
+            const most = Math.max(1, Math.min(Number(MAX), files.length));
+            total = Math.min(Math.max(1, Math.ceil(sum / target)), most);
+            const slow = files.filter((file) => alone.get(file) > target);
+            console.error(`shard-target-minutes ${TARGET}: ~${Math.round(sum)} s of tests, so ${total} shards${Math.ceil(sum / target) > most ? `, capped at ${most} by max-shards ${MAX}` : ''}`);
+            if (slow.length) console.error(`${slow.length} files took over ${TARGET} minutes in every run, so no shard count brings their shard under it: ${slow.join(', ')}`);
+          }
+          const shards = Array.from({ length: total }, () => ({ load: 0, swings: 0, files: [] }));
           const order = [...files].sort((a, b) => weight(b) - weight(a) || a.localeCompare(b));
           for (const file of [...order.filter((file) => swings.has(file)), ...order.filter((file) => !swings.has(file))]) {
             const swing = swings.has(file);
@@ -365,10 +423,13 @@ jobs:
           shards.forEach((shard, i) => console.error(`shard ${i}: ${shard.files.length} files, ~${Math.round(shard.load)} s`));
           const from = runs.map((run) => `${run.event} ${run.id}`).join(', ');
           console.error(`timings for ${weights.size} of ${files.length} files, ${walled.size} by wall time, the most each took in ${runs.length} runs${from ? ` (${from})` : ''}`);
+          console.error(`${scaled} of ${reports} node --test reports named their duration, so each of their files counts its share of it`);
           if (dropped.size) console.error(`the test model leaves out ${dropped.size} files whose tests it skips: ${[...dropped].join(', ')}`);
           console.error(`${swings.size} files took over twice their median at most, spread evenly first${swings.size ? `: ${order.filter((file) => swings.has(file)).join(', ')}` : ''}`);
           console.log(`split=${JSON.stringify(shards.map((shard) => shard.files.join('\n')))}`);
           console.log(`files=${JSON.stringify(files)}`);
+          console.log(`total=${total}`);
+          console.log(`shards=${JSON.stringify([...Array(total).keys()])}`);
           EOF
 
       - id: bots
@@ -453,7 +514,7 @@ jobs:
           EOF
 
   deploy:
-    needs: lint
+    needs: plan
     if: inputs.deploy != '' && github.event_name == 'pull_request'
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -611,14 +672,14 @@ jobs:
           exit 0
 
   test:
-    needs: [lint, deploy]
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled() && needs.lint.result == 'success' && needs.deploy.result != 'failure'
+    needs: [plan, deploy]
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled() && needs.plan.result == 'success' && needs.deploy.result != 'failure'
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.lint.outputs.shards) }}
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
@@ -674,13 +735,13 @@ jobs:
         env:
           TEST: ${{ inputs.test }}
           GLOB: ${{ inputs.test-glob }}
-          FILES: ${{ fromJSON(needs.lint.outputs.split)[matrix.shard] }}
+          FILES: ${{ fromJSON(needs.plan.outputs.split)[matrix.shard] }}
           SHARD: ${{ matrix.shard }}
           EXTRA_NODE_OPTIONS: ${{ inputs.node-options }}
           STAGING_URL: ${{ needs.deploy.outputs.url }}
           SLICC_ARTIFACTS: ${{ inputs.artifacts != '' && format('{0}/artifacts', runner.temp) || '' }}
           FLAKY_RETRY: ${{ inputs.flaky-retry }}
-          FLAKY: ${{ needs.lint.outputs.flaky }}
+          FLAKY: ${{ needs.plan.outputs.flaky }}
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
@@ -725,13 +786,13 @@ jobs:
         env:
           TEST: ${{ inputs.test }}
           GLOB: ${{ inputs.test-glob }}
-          FILES: ${{ fromJSON(needs.lint.outputs.split)[matrix.shard] }}
+          FILES: ${{ fromJSON(needs.plan.outputs.split)[matrix.shard] }}
           SHARD: ${{ matrix.shard }}
           EXTRA_NODE_OPTIONS: ${{ inputs.node-options }}
           STAGING_URL: ${{ needs.deploy.outputs.url }}
           SLICC_ARTIFACTS: ${{ inputs.artifacts != '' && format('{0}/artifacts', runner.temp) || '' }}
           FLAKY_RETRY: ${{ inputs.flaky-retry }}
-          FLAKY: ${{ needs.lint.outputs.flaky }}
+          FLAKY: ${{ needs.plan.outputs.flaky }}
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
@@ -920,9 +981,9 @@ jobs:
           Invoke-Expression $env:WINDOWS_TEST
 
   integration:
-    needs: [lint, test, windows]
+    needs: [plan, lint, test, windows]
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled()
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
@@ -963,22 +1024,23 @@ jobs:
       - name: Flaky verdict
         if: inputs.flaky-retry > 0
         env:
-          FLAKY: ${{ needs.lint.outputs.flaky }}
+          FLAKY: ${{ needs.plan.outputs.flaky }}
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          FILES: ${{ needs.lint.outputs.files }}
+          FILES: ${{ needs.plan.outputs.files }}
         run: node "$RUNNER_TEMP/slicc-flaky.mjs" verdict
 
       - env:
+          LINT: ${{ needs.lint.result }}
           RESULT: ${{ needs.test.result }}
           WINDOWS: ${{ inputs.windows-test != '' && needs.windows.result || 'off' }}
           REQUIRE: ${{ inputs.require-tests }}
-          FILES: ${{ needs.lint.outputs.files }}
+          FILES: ${{ needs.plan.outputs.files }}
           VERDICT: ${{ inputs.flaky-retry > 0 && format('{0}/slicc-flaky/verdict.json', runner.temp) || '' }}
         run: |
           node --input-type=module <<'EOF'
           import { globSync, readFileSync } from 'node:fs';
-          const { RESULT, WINDOWS, REQUIRE, FILES, VERDICT } = process.env;
+          const { LINT, RESULT, WINDOWS, REQUIRE, FILES, VERDICT } = process.env;
           const files = REQUIRE === 'true' ? JSON.parse(FILES || '[]') : [];
           const shards = new Map(files.map((file) => [file, new Set()]));
           const reports = globSync('junit/**/*.xml').filter((report) => !report.endsWith('.retry.xml'));
@@ -1008,7 +1070,8 @@ jobs:
           for (const file of missing) console.log(`::error title=Integration::${file} matches test-glob but ran on no shard`);
           for (const file of twice) console.log(`::error title=Integration::${file} ran on ${[...shards.get(file)].join(', ')}`);
           const why =
-            RESULT !== 'success' ? `the test job ended with ${RESULT}`
+            LINT !== 'success' ? `the lint job ended with ${LINT}`
+            : RESULT !== 'success' ? `the test job ended with ${RESULT}`
             : WINDOWS !== 'off' && WINDOWS !== 'success' ? `the windows job ended with ${WINDOWS}`
             : failed > 0 ? `${failed} of ${tests} tests failed`
             : tests === 0 && REQUIRE === 'true' ? 'no test ran (a repo without node tests sets require-tests: false)'
@@ -1032,9 +1095,9 @@ jobs:
           EOF
 
   flaky:
-    needs: [lint, test, integration]
+    needs: [plan, test, integration]
     if: inputs.flaky-retry > 0 && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled()
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     continue-on-error: true
     permissions:
@@ -1062,19 +1125,19 @@ jobs:
       - name: Flaky report
         env:
           GH_TOKEN: ${{ github.token }}
-          FLAKY: ${{ needs.lint.outputs.flaky }}
+          FLAKY: ${{ needs.plan.outputs.flaky }}
           STRICT: ${{ inputs.strict-tests }}
           QUIET: ${{ inputs.flaky-quiet-branches }}
           CLOSE_AFTER: ${{ inputs.flaky-close-after }}
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          FILES: ${{ needs.lint.outputs.files }}
+          FILES: ${{ needs.plan.outputs.files }}
         run: node "$RUNNER_TEMP/slicc-flaky.mjs" report
 
   context:
-    needs: lint
-    if: needs.lint.outputs.review == 'true'
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
+    needs: plan
+    if: needs.plan.outputs.review == 'true'
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     permissions:
       contents: read
       issues: read
@@ -1162,8 +1225,8 @@ jobs:
           path: ${{ runner.temp }}/context/
 
   reviewer:
-    needs: [lint, test, deploy, context]
-    if: needs.lint.outputs.review == 'true' && needs.lint.outputs.bedrock == 'true' && !cancelled() && needs.test.result != 'skipped' && needs.context.result == 'success' && needs.deploy.result != 'failure'
+    needs: [plan, lint, test, deploy, context]
+    if: needs.plan.outputs.review == 'true' && needs.plan.outputs.bedrock == 'true' && !cancelled() && needs.lint.result == 'success' && needs.test.result != 'skipped' && needs.context.result == 'success' && needs.deploy.result != 'failure'
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
     timeout-minutes: ${{ inputs.review-timeout-minutes }}
     permissions:
@@ -1332,7 +1395,7 @@ jobs:
           use_bedrock: 'true'
           path_to_claude_code_executable: ${{ steps.claude-code.outputs.path }}
           github_token: ${{ github.token }}
-          allowed_bots: ${{ needs.lint.outputs.claude-bots }}
+          allowed_bots: ${{ needs.plan.outputs.claude-bots }}
           claude_args: >-
             --model ${{ env.CLAUDE_MODEL }}
             --add-dir ${{ runner.temp }}/base
@@ -1374,7 +1437,7 @@ jobs:
           use_bedrock: 'true'
           path_to_claude_code_executable: ${{ steps.claude-code.outputs.path }}
           github_token: ${{ github.token }}
-          allowed_bots: ${{ needs.lint.outputs.claude-bots }}
+          allowed_bots: ${{ needs.plan.outputs.claude-bots }}
           claude_args: >-
             --model ${{ env.CLAUDE_FALLBACK_MODEL }}
             --add-dir ${{ runner.temp }}/base
@@ -1415,7 +1478,7 @@ jobs:
           model: ${{ env.CODEX_MODEL }}
           sandbox: danger-full-access
           safety-strategy: ${{ runner.environment == 'github-hosted' && 'drop-sudo' || 'unsafe' }}
-          allow-bot-users: ${{ needs.lint.outputs.codex-bots }}
+          allow-bot-users: ${{ needs.plan.outputs.codex-bots }}
 
       - name: Codex outcome
         if: matrix.agent == 'codex' && steps.codex.outcome != 'skipped'
@@ -1456,7 +1519,7 @@ jobs:
           model: ${{ env.CODEX_FALLBACK_MODEL }}
           sandbox: danger-full-access
           safety-strategy: ${{ runner.environment == 'github-hosted' && 'drop-sudo' || 'unsafe' }}
-          allow-bot-users: ${{ needs.lint.outputs.codex-bots }}
+          allow-bot-users: ${{ needs.plan.outputs.codex-bots }}
 
       - name: Codex retry outcome
         if: '!cancelled() && steps.codex-retry.outcome != ''skipped'''
@@ -1483,9 +1546,9 @@ jobs:
           if-no-files-found: ignore
 
   post:
-    needs: [lint, reviewer]
-    if: '!cancelled() && needs.lint.outputs.review == ''true'' && needs.reviewer.result != ''skipped'''
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
+    needs: [plan, reviewer]
+    if: '!cancelled() && needs.plan.outputs.review == ''true'' && needs.reviewer.result != ''skipped'''
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     permissions:
       contents: read
       issues: write
@@ -1635,18 +1698,18 @@ jobs:
           EOF
 
   review:
-    needs: [lint, integration, reviewer]
+    needs: [plan, lint, integration, reviewer]
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled()
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     steps:
-      - if: needs.lint.outputs.review == 'true'
+      - if: needs.plan.outputs.review == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           name: findings-claude
           path: findings/findings-claude
 
-      - if: needs.lint.outputs.review == 'true'
+      - if: needs.plan.outputs.review == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
@@ -1654,12 +1717,17 @@ jobs:
           path: findings/findings-codex
 
       - env:
+          LINT: ${{ needs.lint.result }}
           EVENT: ${{ github.event_name }}
-          REVIEW: ${{ needs.lint.outputs.review }}
-          BEDROCK: ${{ needs.lint.outputs.bedrock }}
+          REVIEW: ${{ needs.plan.outputs.review }}
+          BEDROCK: ${{ needs.plan.outputs.bedrock }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
           INTEGRATION: ${{ needs.integration.result }}
         run: |
+          if [ "$LINT" != success ]; then
+            echo "::error title=Review::the lint job ended with ${LINT:-no result}, so the change can't merge"
+            exit 1
+          fi
           if [ "$EVENT" = merge_group ]; then
             echo "merge queue: reviewed on the pull request"
             exit 0

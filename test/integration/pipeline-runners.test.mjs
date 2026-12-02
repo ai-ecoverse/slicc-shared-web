@@ -10,6 +10,7 @@ const text = readFileSync(`${root}/.github/workflows/pipeline.yml`, 'utf8');
 const fork =
   "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest'";
 const pool = `\${{ ${fork} || inputs.runs-on }}`;
+const light = `\${{ ${fork} || inputs.light-runs-on }}`;
 
 function jobs() {
   const body = text.slice(text.indexOf('\njobs:\n'));
@@ -30,14 +31,40 @@ function jobs() {
 const value = (lines, key) =>
   lines.map((line) => new RegExp(`^ {4}${key}:\\s*(.+?)\\s*$`).exec(line)?.[1]).find(Boolean);
 
-test('only release runs on ubuntu-latest and windows on windows-latest; every other job runs on the pool, a fork on ubuntu-latest', () => {
+test('release runs on ubuntu-latest, windows on windows-latest, the light jobs on light-runs-on, every other job on the pool, and a fork on ubuntu-latest', () => {
   const all = jobs();
   assert.ok(Object.keys(all).length >= 8, Object.keys(all).join());
   const hosted = { release: 'ubuntu-latest', windows: 'windows-latest' };
+  const lights = ['plan', 'integration', 'flaky', 'context', 'post', 'review'];
   for (const [name, lines] of Object.entries(all)) {
-    assert.equal(value(lines, 'runs-on'), hosted[name] ?? pool, name);
+    assert.equal(
+      value(lines, 'runs-on'),
+      hosted[name] ?? (lights.includes(name) ? light : pool),
+      name
+    );
   }
+  for (const name of ['lint', 'deploy', 'test', 'reviewer', 'model', 'downloads'])
+    assert.equal(value(all[name], 'runs-on'), pool, name);
   assert.match(text, /runs-on:\n {8}type: string\n {8}default: cloud-run-job/);
+  assert.match(text, /light-runs-on:\n {8}type: string\n {8}default: ubuntu-latest/);
+});
+
+test('the light jobs run no pull request or caller code and need nothing but node, git, curl and jq', () => {
+  const all = jobs();
+  for (const name of ['plan', 'integration', 'flaky', 'context', 'post', 'review']) {
+    const body = all[name].join('\n');
+    assert.doesNotMatch(
+      body,
+      /npm (ci|install|test|run)\b|inputs\.(lint|test|deploy|review-browser|windows-test|after-release) \}\}/,
+      name
+    );
+    assert.doesNotMatch(
+      body,
+      /\bsudo\b|apt-get|Xvfb|slicc-cdp|\bgh (api|pr|issue|release)\b/,
+      name
+    );
+    assert.doesNotMatch(body, /actions\/cache/, name);
+  }
 });
 
 test('deploy runs on pull requests only, with an OIDC token', () => {
@@ -47,7 +74,7 @@ test('deploy runs on pull requests only, with an OIDC token', () => {
 });
 
 test('reviewers start only when the repo can read the Bedrock secret', () => {
-  assert.match(jobs().reviewer.join('\n'), /needs\.lint\.outputs\.bedrock == 'true'/);
+  assert.match(jobs().reviewer.join('\n'), /needs\.plan\.outputs\.bedrock == 'true'/);
   assert.match(jobs().review.join('\n'), /AWS_BEARER_TOKEN_BEDROCK isn't available to this repo/);
 });
 
@@ -136,20 +163,29 @@ test('context takes the diff from git and survives an API quota running out', ()
   assert.doesNotMatch(text, /search_artifacts: true/);
 });
 
-test('lint plans the split once from earlier merge queue runs, else pull request runs', () => {
-  const lint = jobs().lint.join('\n');
-  assert.match(lint, /for \(const event of \['merge_group', 'pull_request'\]\)/);
-  assert.match(lint, /split: \$\{\{ steps\.split\.outputs\.split \}\}/);
-  assert.match(lint, /id: split\n {8}if: [^\n]+\n {8}shell: bash\n/);
+test('plan plans the split once from earlier merge queue runs, else pull request runs', () => {
+  const plan = jobs().plan.join('\n');
+  assert.match(plan, /for \(const event of \['merge_group', 'pull_request'\]\)/);
+  assert.match(plan, /split: \$\{\{ steps\.split\.outputs\.split \}\}/);
+  assert.match(
+    plan,
+    /shards: \$\{\{ steps\.split\.outputs\.shards \|\| steps\.shards\.outputs\.shards \}\}/
+  );
+  assert.match(plan, /id: split\n {8}if: [^\n]+\n {8}shell: bash\n/);
   const test = jobs().test.join('\n');
   assert.doesNotMatch(test, /action-download-artifact|split-tests-by-timings/);
-  assert.match(test, /FILES: \$\{\{ fromJSON\(needs\.lint\.outputs\.split\)\[matrix\.shard\] \}\}/);
+  assert.match(test, /FILES: \$\{\{ fromJSON\(needs\.plan\.outputs\.split\)\[matrix\.shard\] \}\}/);
+  assert.match(test, /shard: \$\{\{ fromJSON\(needs\.plan\.outputs\.shards\) \}\}/);
+  assert.doesNotMatch(
+    jobs().lint.join('\n'),
+    /outputs:|id: (split|shards|pick|bots|review|flaky|bedrock)\b/
+  );
 });
 
 test('integration fails when a test-glob file ran on no shard or on two', () => {
   const integration = jobs().integration.join('\n');
-  assert.match(integration, /needs: \[lint, test, windows\]/);
-  assert.match(integration, /FILES: \$\{\{ needs\.lint\.outputs\.files \}\}/);
+  assert.match(integration, /needs: \[plan, lint, test, windows\]/);
+  assert.match(integration, /FILES: \$\{\{ needs\.plan\.outputs\.files \}\}/);
   assert.match(integration, /ran on no shard/);
   assert.match(integration, /ran on more than one shard/);
   assert.match(integration, /of \$\{files\.length\} test-glob files on exactly one shard/);
@@ -217,6 +253,7 @@ function gate(uploaded) {
       encoding: 'utf8',
       env: {
         ...process.env,
+        LINT: 'success',
         EVENT: 'pull_request',
         REVIEW: 'true',
         BEDROCK: 'true',
@@ -443,9 +480,12 @@ test('reviewers deny only for likely, confirmed problems and comment on narrow r
 });
 
 test('the split weighs each file by its own wall time when shard.cjs recorded one', () => {
-  const lint = jobs().lint.join('\n');
-  assert.match(lint, /\/\\\.\(times\|xml\)\$\/\.test\(name\)/);
-  assert.match(lint, /for \(const \[file, wall\] of walls\) seconds\.set\(file, wall\);/);
+  const plan = jobs().plan.join('\n');
+  assert.match(plan, /\/\\\.\(times\|xml\)\$\/\.test\(name\)/);
+  assert.match(
+    plan,
+    /if \(call\) Object\.assign\(call, \{ seconds: wall\.seconds, walled: true \}\);/
+  );
 });
 
 test('deploy runs pull request code, so it gets no secret unless deploy-secrets names it', () => {

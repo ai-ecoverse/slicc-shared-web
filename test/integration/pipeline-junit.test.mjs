@@ -33,7 +33,14 @@ function verdict(reports) {
     return spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
       cwd: dir,
       encoding: 'utf8',
-      env: { ...process.env, RESULT: 'success', WINDOWS: 'off', REQUIRE: 'true', FILES: '[]' },
+      env: {
+        ...process.env,
+        LINT: 'success',
+        RESULT: 'success',
+        WINDOWS: 'off',
+        REQUIRE: 'true',
+        FILES: '[]',
+      },
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
