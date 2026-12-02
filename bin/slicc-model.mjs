@@ -27,6 +27,7 @@ const MASS = 20;
 const MASS_SHARE = 0.05;
 const EVIDENCE = 3;
 const RESERVE = 0.4;
+const STRIKES = 3;
 const MARGIN = 180000;
 const BUILD = { tries: 5, backoff: 2000, timeout: 60000 };
 const SELECT = { tries: 2, backoff: 1000, timeout: 15000, span: 10000 };
@@ -211,6 +212,7 @@ export function emptyModel(now) {
     pruned: null,
     pending: false,
     complete: null,
+    stuck: null,
     week: [],
     tests: {},
     files: {},
@@ -561,7 +563,7 @@ function short(ctx) {
   return '';
 }
 
-export function boundary(list, stop) {
+function holdBack(list, stop) {
   const sha = (artifact) => artifact.workflow_run?.head_sha;
   const later = list.slice(stop);
   let end = list
@@ -577,6 +579,12 @@ export function boundary(list, stop) {
   return end;
 }
 
+export function boundary(list, stop) {
+  let end = stop;
+  for (let next = holdBack(list, end); next < end; next = holdBack(list, end)) end = next;
+  return end;
+}
+
 function entriesOf(zip) {
   try {
     return unzip(zip);
@@ -585,17 +593,59 @@ function entriesOf(zip) {
   }
 }
 
-async function fetchRuns(call, ctx, list, locate) {
+const download = (call, ctx, artifact) =>
+  call('GET', `repos/${ctx.repo}/actions/artifacts/${artifact.id}/zip`).catch((error) => error);
+
+async function alone(call, ctx, list, index) {
+  const next = list[index + 1];
+  if (!next || short(ctx)) return false;
+  return !((await download(call, ctx, next)) instanceof Error);
+}
+
+function strike(model, artifact, now) {
+  const same = model.stuck?.id === artifact.id;
+  if (same && now - at(model.stuck.at) < DAY) return false;
+  model.stuck = {
+    id: artifact.id,
+    count: same ? model.stuck.count + 1 : 1,
+    since: same ? model.stuck.since : iso(now),
+    at: iso(now),
+  };
+  return true;
+}
+
+async function failed(call, ctx, model, list, index, error) {
+  const artifact = list[index];
+  if (error.kind !== 'failed' || !(await alone(call, ctx, list, index)))
+    return { why: error.message };
+  const noted = strike(model, artifact, ctx.now);
+  const name = `artifact ${artifact.id} of run ${artifact.workflow_run?.id}`;
+  if (model.stuck.count < STRIKES)
+    return {
+      noted,
+      why: `${error.message}; ${name} alone failed (${model.stuck.count} of ${STRIKES} builds)`,
+    };
+  console.log(
+    `::warning title=Test model::passed over ${name}: its download failed on ${STRIKES} builds since ${model.stuck.since} while later ones downloaded (${error.message})`
+  );
+  model.stuck = null;
+  return { noted: true, skip: true };
+}
+
+async function fetchRuns(call, ctx, model, list, locate) {
   const runs = [];
   const gone = [];
+  let noted = false;
   for (const [index, artifact] of list.slice(0, MAX_RUNS).entries()) {
     const why = short(ctx);
-    if (why) return { runs, gone, stop: index, why };
-    const zip = await call('GET', `repos/${ctx.repo}/actions/artifacts/${artifact.id}/zip`).catch(
-      (error) => error
-    );
-    if (zip instanceof Error && zip.kind !== 'gone')
-      return { runs, gone, stop: index, why: zip.message };
+    if (why) return { runs, gone, noted, stop: index, why };
+    const zip = await download(call, ctx, artifact);
+    if (zip instanceof Error && zip.kind !== 'gone') {
+      const verdict = await failed(call, ctx, model, list, index, zip);
+      noted ||= Boolean(verdict.noted);
+      if (!verdict.skip) return { runs, gone, noted, stop: index, why: verdict.why };
+    }
+    if (model.stuck?.id === artifact.id && !(zip instanceof Error)) model.stuck = null;
     const entries = zip instanceof Error ? undefined : entriesOf(zip);
     if (!entries) {
       gone.push(index);
@@ -610,7 +660,8 @@ async function fetchRuns(call, ctx, list, locate) {
     runs.push({ ...readRun(entries, meta, locate), index });
   }
   const stop = Math.min(list.length, MAX_RUNS);
-  return { runs, gone, stop, why: stop < list.length ? `at most ${MAX_RUNS} runs a build` : '' };
+  const why = stop < list.length ? `at most ${MAX_RUNS} runs a build` : '';
+  return { runs, gone, noted, stop, why };
 }
 
 async function absorbRuns(call, ctx, model) {
@@ -618,7 +669,7 @@ async function absorbRuns(call, ctx, model) {
   const through = model.through ? at(model.through) : ctx.now - HISTORY * DAY;
   const list = await timings(call, ctx, through, cutoff, !model.through);
   const locate = locator(git(['ls-files', '-z']).split('\0').filter(Boolean));
-  const fetched = await fetchRuns(call, ctx, list, locate);
+  const fetched = await fetchRuns(call, ctx, model, list, locate);
   const end = boundary(list, fetched.stop);
   const runs = fetched.runs.filter((run) => run.index < end);
   const passed = passes(runs);
@@ -632,7 +683,15 @@ async function absorbRuns(call, ctx, model) {
   else if (end > 0) model.through = list[end - 1].created_at;
   model.pending = end < list.length;
   const gone = fetched.gone.filter((index) => index < end).length;
-  return { runs: runs.length, real, gone, end, total: list.length, why: fetched.why };
+  return {
+    runs: runs.length,
+    real,
+    gone,
+    end,
+    total: list.length,
+    why: fetched.why,
+    noted: fetched.noted,
+  };
 }
 
 export async function build(env = process.env) {
@@ -666,7 +725,7 @@ export async function build(env = process.env) {
     console.log(
       `::warning title=Test model::took ${result.end} of ${result.total} runs, through ${model.through ?? 'none'}, and stopped: ${result.why}; the next push to main resumes there`
     );
-  if (result.end === 0 && result.total > 0) {
+  if (result.end === 0 && result.total > 0 && !result.noted) {
     output(env, 'upload=false');
     return 0;
   }
