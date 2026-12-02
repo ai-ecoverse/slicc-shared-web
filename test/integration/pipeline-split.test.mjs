@@ -458,9 +458,21 @@ test('each file counts its share of its node --test run, so files that ran side 
 
 test('shard-target-minutes takes the shard count from the predicted time, up to max-shards and the number of files', () => {
   const cases = [
-    [{ TARGET: '1' }, 2, /shard-target-minutes 1: ~110 s of tests, so 2 shards\n/],
-    [{ TARGET: '2' }, 1, /shard-target-minutes 2: ~110 s of tests, so 1 shards\n/],
-    [{ TARGET: '0.5' }, 4, /shard-target-minutes 0\.5: ~110 s of tests, so 4 shards\n/],
+    [
+      { TARGET: '1' },
+      2,
+      /shard-target-minutes 1: ~110 s of tests at each file's median, so 2 shards\n/,
+    ],
+    [
+      { TARGET: '2' },
+      1,
+      /shard-target-minutes 2: ~110 s of tests at each file's median, so 1 shards\n/,
+    ],
+    [
+      { TARGET: '0.5' },
+      4,
+      /shard-target-minutes 0\.5: ~110 s of tests at each file's median, so 4 shards\n/,
+    ],
     [{ TARGET: '0.5', MAX: '3' }, 3, /so 3 shards, capped at 3 by max-shards 3\n/],
     [{ TARGET: '0.25' }, 4, /so 4 shards, capped at 4 by max-shards 20\n/],
     [{ TARGET: '0' }, 7, /^(?![\s\S]*shard-target-minutes)/],
@@ -503,4 +515,46 @@ test('the shard count and the split come from plan, and a fixed shards still set
   );
   const { total } = split(concurrent(), 3);
   assert.equal(total, 3);
+});
+
+test('shard-target-minutes counts each file at its median, while the split still weighs it by its most', () => {
+  const rows = [
+    [
+      ['a', 100],
+      ['b', 10],
+      ['c', 10],
+      ['d', 10],
+    ],
+    [
+      ['a', 10],
+      ['b', 10],
+      ['c', 10],
+      ['d', 10],
+    ],
+    [
+      ['a', 10],
+      ['b', 10],
+      ['c', 10],
+      ['d', 10],
+    ],
+  ];
+  const fixture = api({
+    queued: [run(3, 'merge_group'), run(2, 'merge_group'), run(1, 'merge_group')],
+    timings: [30, 20, 10].map((id) => artifact(id, 'timings', id / 10)),
+    zips: Object.fromEntries(
+      rows.map((row, i) => [30 - i * 10, [['junit-0/0-1.times', times(row)]]])
+    ),
+  });
+  const { shards, stderr, total, matrix } = split(fixture, 7, undefined, { TARGET: '0.5' });
+  assert.match(
+    stderr,
+    /shard-target-minutes 0\.5: ~40 s of tests at each file's median, so 2 shards\n/
+  );
+  assert.equal(total, 2);
+  assert.deepEqual(matrix, [0, 1]);
+  assert.deepEqual(shards, [['a'], ['b', 'c', 'd']]);
+  assert.match(stderr, /shard 0: 1 files, ~100 s\nshard 1: 3 files, ~30 s\n/);
+  const one = split(fixture, 7, undefined, { TARGET: '1' });
+  assert.equal(one.total, 1);
+  assert.match(one.stderr, /~40 s of tests at each file's median, so 1 shards\n/);
 });
