@@ -211,3 +211,72 @@ test('shard.cjs preloads the pick into each test file’s process only when a pi
     process.execArgv.splice(0, Number.POSITIVE_INFINITY, ...saved.execArgv);
   }
 });
+
+test('a skipped parent still runs when its callback can register subtests, so a child the pick keeps or never saw still runs', async () => {
+  const dir = await fixture({
+    sha: 'abc',
+    skip: {
+      'd.test.mjs': ['old parent', 'helper parent', 'quiet leaf', 'plain leaf'],
+    },
+  });
+  await writeFile(
+    join(dir, 'd.test.mjs'),
+    `import { test } from 'node:test';
+const register = (t) => t.test('helper child', () => { throw new Error('helper child ran'); });
+test('old parent', async (t) => {
+  await t.test('new child', () => { throw new Error('new child ran'); });
+});
+test('helper parent', (t) => register(t));
+test('quiet leaf', (t) => { t.diagnostic('x'); throw new Error('quiet leaf ran'); });
+test('plain leaf', () => { throw new Error('plain leaf ran'); });
+`
+  );
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const { stdout } = await run(process.execPath, ['--test', 'd.test.mjs'], {
+    cwd: dir,
+    env: {
+      ...env,
+      SLICC_TEST_FILES: 'd.test.mjs',
+      SLICC_TEST_ALL: 'd.test.mjs',
+      SLICC_TEST_SHARD: '0',
+      SLICC_TEST_NODE_OPTIONS: '',
+      SLICC_TEST_PICK: join(dir, 'pick.json'),
+      NODE_OPTIONS: `--require ${shardPath}`,
+    },
+  }).catch((error) => error);
+  assert.match(stdout, /new child ran/);
+  assert.match(stdout, /helper child ran/);
+  assert.doesNotMatch(stdout, /quiet leaf ran|plain leaf ran/);
+  assert.match(stdout, /ℹ skipped 2\n/);
+});
+
+test('parents tells a leaf from a callback that may register subtests', async () => {
+  const { parents } = await import('../../harness/pick-test.mjs');
+  const helper = () => {};
+  for (const [fn, expected] of [
+    [() => {}, false],
+    [(t, done) => done(), false],
+    [(t) => t.assert.ok(true), false],
+    [async (t) => t.test('x', () => {}), true],
+    [(ctx) => ctx.it('x'), true],
+    [(t) => helper(1, t), true],
+    [({ test }) => test('x'), true],
+    [
+      (t) => {
+        const alias = t;
+        return alias;
+      },
+      true,
+    ],
+    [(t) => helper(...[t]), true],
+    [
+      async function named(t) {
+        await t.test('x');
+      },
+      true,
+    ],
+    ['not a function', false],
+  ])
+    assert.equal(parents(fn), expected, String(fn));
+});

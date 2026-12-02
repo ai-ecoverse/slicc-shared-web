@@ -71,12 +71,26 @@ function patch(fn) {
   return hooked;
 }
 
+const IDENT = /^\s*(?:async\s+)?(?:function\b[^(]*)?\(?\s*([A-Za-z_$][\w$]*)\s*[,)=]/;
+
+export function parents(fn) {
+  if (typeof fn !== 'function' || fn.length === 0) return false;
+  const source = Function.prototype.toString.call(fn);
+  const param = IDENT.exec(source)?.[1];
+  if (!param) return true;
+  const body = source.slice(source.indexOf(param) + param.length);
+  const name = param.replace(/\$/g, '\\$');
+  return new RegExp(
+    `\\b${name}\\s*(?:\\.\\s*(?:test|it)\\b|\\[|[,)\\]}])|[(,\\[{]\\s*${name}\\s*[,)\\]}]|\\.\\.\\.\\s*${name}\\b|=\\s*${name}\\b`
+  ).test(body);
+}
+
 function adjust(args, frame) {
   const at = args.findIndex((arg) => typeof arg === 'function');
   const fn = at >= 0 ? args[at] : undefined;
   const name = typeof args[0] === 'string' ? args[0] : (fn?.name ?? '');
   const file = frame && normalize(relative(process.cwd(), frame.path));
-  if (!skip.get(file)?.has(name)) return at >= 0 ? args.with(at, patch(fn)) : args;
+  if (!skip.get(file)?.has(name) || parents(fn)) return at >= 0 ? args.with(at, patch(fn)) : args;
   const options = args.find((arg) => arg && typeof arg === 'object');
   return [name, { ...options, skip: reason }, fn];
 }
