@@ -161,6 +161,7 @@ test('the model job runs on pushes to main only, one at a time, and uploads the 
   assert.equal(build.run, 'node "$RUNNER_TEMP/slicc-model.mjs" build');
   assert.equal(build.env.QUIET, '${{ inputs.flaky-quiet-branches }}');
   assert.equal(build.env.STRICT, '${{ inputs.strict-tests }}');
+  assert.equal(build.env.TIMEOUT, '${{ inputs.timeout-minutes }}');
   const upload = model.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(upload.if, "steps.build.outputs.upload == 'true'");
   assert.equal(upload.with.name, 'test-model');

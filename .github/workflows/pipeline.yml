@@ -2149,6 +2149,7 @@ jobs:
           QUIET: ${{ inputs.flaky-quiet-branches }}
           WINDOW: ${{ inputs.test-model-window }}
           VALUE: ${{ inputs.test-model-value }}
+          TIMEOUT: ${{ inputs.timeout-minutes }}
           OUT: ${{ runner.temp }}/model
         run: node "$RUNNER_TEMP/slicc-model.mjs" build
 
