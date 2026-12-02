@@ -1067,8 +1067,16 @@ jobs:
           }
           const missing = files.filter((file) => shards.get(file).size === 0);
           const twice = files.filter((file) => shards.get(file).size > 1);
+          const named = (file) => {
+            const count = new Map();
+            for (const at of shards.get(file)) {
+              const name = at.endsWith('.files') && /^\d+-/.test(at) ? `junit-${at.split('-')[0]}` : at;
+              count.set(name, (count.get(name) ?? 0) + 1);
+            }
+            return [...count].sort(([x], [y]) => x.localeCompare(y, 'en', { numeric: true })).map(([name, n]) => (n > 1 ? `${name} ${n} times` : name)).join(', ');
+          };
           for (const file of missing) console.log(`::error title=Integration::${file} matches test-glob but ran on no shard`);
-          for (const file of twice) console.log(`::error title=Integration::${file} ran on ${[...shards.get(file)].join(', ')}`);
+          for (const file of twice) console.log(`::error title=Integration::${file} ran on ${named(file)}`);
           const why =
             LINT !== 'success' ? `the lint job ended with ${LINT}`
             : RESULT !== 'success' ? `the test job ended with ${RESULT}`
