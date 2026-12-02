@@ -82,7 +82,8 @@ if (list !== undefined && process.execArgv.includes('--test') && !env.NODE_TEST_
   record(chosen ?? expand(process.argv.slice(1)));
   const junit = env.SLICC_TEST_JUNIT;
   const timer = junit ? ` --require ${join(__dirname, 'file-time.cjs')}` : '';
-  env.NODE_OPTIONS = `${env.SLICC_TEST_NODE_OPTIONS ?? ''}${timer}`.trim();
+  const pick = env.SLICC_TEST_PICK ? ` --require ${join(__dirname, 'pick.cjs')}` : '';
+  env.NODE_OPTIONS = `${env.SLICC_TEST_NODE_OPTIONS ?? ''}${timer}${pick}`.trim();
   if (junit) env.SLICC_TEST_TIMES = junit.replace(/(\.xml)?$/, `-${process.pid}.times`);
   for (const name of [
     'SLICC_TEST_NODE_OPTIONS',
