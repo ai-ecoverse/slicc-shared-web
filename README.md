@@ -32,6 +32,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   push:
     branches: [main]
@@ -55,7 +56,7 @@ jobs:
     secrets: inherit
 ```
 
-The caller cancels superseded runs on pull requests only, so a push to `main` never cancels a release partway through.
+The caller cancels superseded runs on pull requests only, so a push to `main` never cancels a release partway through. `ready_for_review` starts the review of a pull request that was a draft ([below](#which-pull-requests-get-a-review)); GitHub's default types (`opened`, `synchronize`, `reopened`) leave it out, so it is listed with them.
 
 | Job | Pull request | Merge queue | `main` |
 |---|---|---|---|
@@ -142,7 +143,7 @@ Each reviewer answers with `findings.json`, held to one JSON schema:
 
 **Artifacts the caller built.** A caller whose own jobs build something the tests or the reviewers need (packages, say) runs them before the pipeline (`needs:` on the job that `uses:` it) and names them with `artifacts`, a [download-artifact](https://github.com/actions/download-artifact) `pattern` such as `host-*`. Every test shard gets the matching artifacts of the run in `$RUNNER_TEMP/artifacts/<artifact>/`, and each reviewer in `$RUNNER_TEMP/review/artifacts/<artifact>/`, before `review-browser` runs, so the hook can load the change's build into both sides' browsers; the test step and the hook get that directory as `SLICC_ARTIFACTS`, and the prompt names it. Without `artifacts` nothing is downloaded and `SLICC_ARTIFACTS` is empty.
 
-**Review** is the check that stands for the reviews. On a pull request that gets a review it passes when both reviewers' `findings.json` say `approved`; when the repo can't read `AWS_BEARER_TOKEN_BEDROCK`, the reviewers don't start and it fails, naming the secret. On one that doesn't (a Renovate pull request outside `review-renovate`) it passes when `integration` did. In the merge queue it passes when lint did, since the pull request was reviewed already. Whatever the reviews say, it fails unless lint succeeded. Require it next to `ci / integration`, as `ci / review`.
+**Review** is the check that stands for the reviews. On a pull request that gets a review it passes when both reviewers' `findings.json` say `approved`; when the repo can't read `AWS_BEARER_TOKEN_BEDROCK`, the reviewers don't start and it fails, naming the secret. On a probe branch or a draft, which [get none](#which-pull-requests-get-a-review), it fails and says why. On one that doesn't get a review for any other reason (a Renovate pull request outside `review-renovate`) it passes when `integration` did. It fails when `plan` decided nothing, rather than taking that for no review. In the merge queue it passes when lint did, since the pull request was reviewed already. Whatever the reviews say, it fails unless lint succeeded. Require it next to `ci / integration`, as `ci / review`.
 
 ### Which pull requests get a review
 
@@ -156,6 +157,13 @@ Every pull request does, except Renovate's: one opened by `renovate[bot]` from a
 ```
 
 `*` reviews every Renovate pull request. With the default, none, a Renovate pull request is held only by its integration tests.
+
+Two other kinds of pull request get no review, so they cost no Bedrock calls. `ci / review` fails for both, with a line that says why, rather than passing: a probe can then never merge, and a draft only once it is ready and reviewed. (A job that is skipped would count as passed for a required check, so the `review` job always runs.)
+
+- **Probes:** a pull request whose head branch matches one of the globs in `review-skip-branches`, one per line: `probe/**` by default, the same convention as `flaky-quiet-branches`; empty reviews every branch. The line is `no AI review for probe branches: probe/x matches review-skip-branches (probe/**), so it can't merge; open the change from another branch to get it reviewed`. It fails rather than passes because the merge queue's `ci / review` trusts the pull request's: a change pushed to, or renamed as, a `probe/` branch would otherwise reach the queue with no review. Renaming the branch back needs a push, or closing and reopening the pull request, since a re-run keeps its event and so the old branch name.
+- **Drafts:** a pull request while it is a draft (`no AI review while the pull request is a draft: it runs when the pull request is marked ready for review`). Marking it ready starts a new run on the same commit, with the review, and that run's `ci / review` replaces the draft's; lint, the deploy and the tests run again too. A push to a draft runs without the review again, and a re-run of a draft's run keeps its event and fails again. This needs `ready_for_review` in the caller's `pull_request` `types`, [above](#pipeline). Without it the new run would never start, so `plan` reads the caller's workflow file (from `github.workflow_ref`) in its checkout, and when `ready_for_review` appears nowhere in it, a draft is reviewed at once, as before, with a warning that names the file.
+
+A Renovate pull request that gets no review anyway is unaffected: as a draft too, it passes when `integration` did.
 
 A repo whose own GitHub App pushes onto Renovate's branches (a refresh commit, say) names it in `renovate-bots`, by login, one per line or comma-separated, with or without `[bot]`: `homescoop-renovate-refresh`. A push by a listed bot onto a `renovate/` branch of a pull request `renovate[bot]` opened counts as Renovate's own, so it skips review exactly like Renovate's pushes unless the group matches `review-renovate`, and both reviewers accept the bot as the actor when the group does get a review. A push by it anywhere else gets a review as usual. List only a bot the repo controls. An entry that isn't a plain login (letters, digits and hyphens), `*` or any other wildcard included, fails `lint`.
 
@@ -186,6 +194,7 @@ The commands in `lint`, `test`, `deploy`, `review-browser` and `after-release` r
 | `review-timeout-minutes` | `60` | how long each reviewer may take |
 | `review-screenshots` | `30` | the most screenshots a reviewer may attach |
 | `review-renovate` | none | globs of Renovate group slugs whose pull requests get a review |
+| `review-skip-branches` | `probe/**` | newline-separated globs of head branches whose pull requests get no review and can't pass `ci / review`, [above](#which-pull-requests-get-a-review) |
 | `renovate-bots` | none | logins of bots whose pushes onto Renovate's branches count as Renovate's, [above](#which-pull-requests-get-a-review) |
 | `node-options` | none | node flags added to the test step's `NODE_OPTIONS`, such as `--max-old-space-size=8192` |
 | `require-tests` | `true` | `integration` fails when no test ran |

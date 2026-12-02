@@ -106,7 +106,9 @@ test('the final gate reads no private output', () => {
     'FORK',
     'INTEGRATION',
     'LINT',
+    'PLAN',
     'REVIEW',
+    'SKIP',
   ]);
   assert.equal(final.env.LINT, '${{ needs.lint.result }}');
 });
