@@ -73,9 +73,14 @@ function patch(fn) {
 
 const IDENT = /^\s*(?:async\s+)?(?:function\b[^(]*)?\(?\s*([A-Za-z_$][\w$]*)\s*[,)=]/;
 
+const REGISTERS = /\barguments\b|(?<![\w$.])(?:test|it|describe|suite)\s*(?:\.\s*\w+\s*)?\(/;
+
 export function parents(fn) {
-  if (typeof fn !== 'function' || fn.length === 0) return false;
+  if (typeof fn !== 'function') return false;
   const source = Function.prototype.toString.call(fn);
+  const open = source.search(/=>|\{/);
+  if (REGISTERS.test(source.slice(Math.max(open, 0)))) return true;
+  if (fn.length === 0) return false;
   const param = IDENT.exec(source)?.[1];
   if (!param) return true;
   const body = source.slice(source.indexOf(param) + param.length);

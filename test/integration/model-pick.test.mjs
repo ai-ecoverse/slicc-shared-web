@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { runInThisContext } from 'node:vm';
 
 const run = promisify(execFile);
 const shardPath = fileURLToPath(new URL('../../harness/shard.cjs', import.meta.url));
@@ -216,7 +217,7 @@ test('a skipped parent still runs when its callback can register subtests, so a 
   const dir = await fixture({
     sha: 'abc',
     skip: {
-      'd.test.mjs': ['old parent', 'helper parent', 'quiet leaf', 'plain leaf'],
+      'd.test.mjs': ['old parent', 'helper parent', 'global parent', 'quiet leaf', 'plain leaf'],
     },
   });
   await writeFile(
@@ -227,6 +228,9 @@ test('old parent', async (t) => {
   await t.test('new child', () => { throw new Error('new child ran'); });
 });
 test('helper parent', (t) => register(t));
+test('global parent', async () => {
+  await test('global child', () => { throw new Error('global child ran'); });
+});
 test('quiet leaf', (t) => { t.diagnostic('x'); throw new Error('quiet leaf ran'); });
 test('plain leaf', () => { throw new Error('plain leaf ran'); });
 `
@@ -247,6 +251,7 @@ test('plain leaf', () => { throw new Error('plain leaf ran'); });
   }).catch((error) => error);
   assert.match(stdout, /new child ran/);
   assert.match(stdout, /helper child ran/);
+  assert.match(stdout, /global child ran/);
   assert.doesNotMatch(stdout, /quiet leaf ran|plain leaf ran/);
   assert.match(stdout, /ℹ skipped 2\n/);
 });
@@ -276,6 +281,9 @@ test('parents tells a leaf from a callback that may register subtests', async ()
       },
       true,
     ],
+    [runInThisContext("(function () { return arguments[0].test('x'); })"), true],
+    [() => helper(), false],
+    [() => [1].map((x) => x.split(',')), false],
     ['not a function', false],
   ])
     assert.equal(parents(fn), expected, String(fn));
