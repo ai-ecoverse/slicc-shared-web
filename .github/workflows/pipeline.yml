@@ -400,15 +400,19 @@ jobs:
           const known = [...weights.values()];
           const guess = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
           const weight = (file) => (weights.get(file) ?? guess) * (pick.share?.[file] ?? 1);
+          const medians = new Map([...samples].map(([file, times]) => [file, [...times].sort((a, b) => a - b)[(times.length - 1) >> 1]]));
+          const usual = [...medians.values()];
+          const middle = usual.length ? usual.reduce((a, b) => a + b, 0) / usual.length : 1;
+          const typical = (file) => (medians.get(file) ?? middle) * (pick.share?.[file] ?? 1);
           const target = Number(TARGET) * 60;
           let total = Number(TOTAL);
           if (target > 0 && weights.size === 0) console.error(`shard-target-minutes ${TARGET}: no timings yet, so ${total} shards from shards`);
           else if (target > 0) {
-            const sum = files.reduce((all, file) => all + weight(file), 0);
+            const sum = files.reduce((all, file) => all + typical(file), 0);
             const most = Math.max(1, Math.min(Number(MAX), files.length));
             total = Math.min(Math.max(1, Math.ceil(sum / target)), most);
             const slow = files.filter((file) => alone.get(file) > target);
-            console.error(`shard-target-minutes ${TARGET}: ~${Math.round(sum)} s of tests, so ${total} shards${Math.ceil(sum / target) > most ? `, capped at ${most} by max-shards ${MAX}` : ''}`);
+            console.error(`shard-target-minutes ${TARGET}: ~${Math.round(sum)} s of tests at each file's median, so ${total} shards${Math.ceil(sum / target) > most ? `, capped at ${most} by max-shards ${MAX}` : ''}`);
             if (slow.length) console.error(`${slow.length} files took over ${TARGET} minutes in every run, so no shard count brings their shard under it: ${slow.join(', ')}`);
           }
           const shards = Array.from({ length: total }, () => ({ load: 0, swings: 0, files: [] }));
