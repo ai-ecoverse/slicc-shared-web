@@ -31,6 +31,8 @@ const temp = (prefix) => {
 const NOW = '2026-12-01T12:00:00.000Z';
 const ROOT = '/home/runner/_work/r/r';
 const T = (name) => `test/integration/${name}.test.mjs`;
+const MODELS = 'repos/o/r/actions/artifacts?name=test-model&per_page=100&page=1';
+const ZIP = (id) => `repos/o/r/actions/artifacts/${id}/zip`;
 
 function zip(entries) {
   const locals = [];
@@ -82,14 +84,40 @@ const junit = (rows) =>
 
 const mock = `import { appendFileSync, readFileSync } from 'node:fs';
 const api = JSON.parse(readFileSync(process.env.API, 'utf8'));
-globalThis.fetch = async (url, { method = 'GET', headers, body }) => {
-  const path = url.slice('https://api.test/'.length);
-  appendFileSync(process.env.CALLS, JSON.stringify({ method, path, body: body && JSON.parse(body) }) + '\\n');
-  if (headers.authorization !== 'Bearer token') return new Response('', { status: 401 });
-  const answer = api[method === 'GET' ? path : method + ' ' + path];
-  if (!answer) return new Response('', { status: 404 });
+const seen = new Map();
+const realNow = Date.now;
+const realTimeout = globalThis.setTimeout;
+let skew = 0;
+const log = (entry) => appendFileSync(process.env.CALLS, JSON.stringify(entry) + '\\n');
+Date.now = () => realNow() + skew;
+globalThis.setTimeout = (fn, ms = 0, ...args) => {
+  skew += ms;
+  log({ sleep: ms });
+  return realTimeout(fn, 0, ...args);
+};
+const reply = (answer, path, redirect) => {
+  const headers = answer.headers ?? {};
+  if (answer.network) throw new TypeError('fetch failed');
+  if (answer.http) return new Response('', { status: answer.http, headers });
+  if (answer.blob && path.startsWith('blob/')) return new Response('', { status: answer.blob });
+  if (answer.zip && !path.startsWith('blob/') && redirect === 'manual')
+    return new Response(null, { status: 302, headers: { ...headers, location: 'https://blob.test/blob/' + path } });
   if (answer.zip) return new Response(Buffer.from(answer.zip, 'base64'));
-  return Response.json(answer);
+  return Response.json(answer, { headers });
+};
+globalThis.fetch = async (url, { method = 'GET', headers = {}, body, redirect } = {}) => {
+  const blob = url.startsWith('https://blob.test/');
+  const path = url.slice((blob ? 'https://blob.test/' : 'https://api.test/').length);
+  log({ method, path, body: body && JSON.parse(body) });
+  if (!blob && headers.authorization !== 'Bearer token') return new Response('', { status: 401 });
+  if (blob && headers.authorization) return new Response('', { status: 400 });
+  const key = blob ? path.slice('blob/'.length) : method === 'GET' ? path : method + ' ' + path;
+  const answer = api[key];
+  if (!answer) return new Response('', { status: 404 });
+  if (!answer.seq) return reply(answer, path, redirect);
+  const count = blob ? (seen.get(key) ?? 1) - 1 : (seen.get(key) ?? 0);
+  if (!blob) seen.set(key, count + 1);
+  return reply(answer.seq[Math.min(count, answer.seq.length - 1)], path, redirect);
 };
 `;
 
@@ -149,6 +177,11 @@ function cliRun(dir, mode, fixture, env = {}) {
     },
   });
   assert.equal(result.status, 0, result.stderr);
+  const log = readFileSync(join(work, 'calls'), 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
   const read = (name) => {
     try {
       return JSON.parse(readFileSync(join(work, 'out', name), 'utf8'));
@@ -159,11 +192,8 @@ function cliRun(dir, mode, fixture, env = {}) {
   return {
     stdout: result.stdout,
     output: readFileSync(join(work, 'output'), 'utf8'),
-    calls: readFileSync(join(work, 'calls'), 'utf8')
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line)),
+    calls: log.filter((entry) => entry.path),
+    sleeps: log.filter((entry) => entry.sleep !== undefined).map((entry) => entry.sleep),
     model: read('model.json'),
     pick: read('pick.json'),
   };
@@ -258,6 +288,7 @@ function history() {
     ],
   ];
   const fixture = {
+    [MODELS]: { artifacts: [] },
     'repos/o/r/actions/artifacts?name=timings&per_page=100&page=1': {
       artifacts: runs
         .map(([artifact]) => artifact)
@@ -296,10 +327,9 @@ test('build learns from the settled runs: a real failure counts, a flake, a mass
   assert.equal(entry('real', 'fork'), undefined);
   assert.ok(model.files[T('quiet')].wall === 5);
   assert.equal(model.week.length, 6);
-  assert.match(
-    stdout,
-    /model: no earlier model \(GET repos\/o\/r\/actions\/artifacts\?name=test-model&per_page=100&page=1: 404\)/
-  );
+  assert.match(stdout, /model: no earlier model, building the first one/);
+  assert.equal(model.pending, false);
+  assert.equal(model.complete, NOW);
   assert.ok(entry('real', 'a <b> > > & &bogus;'), 'entities in a name are decoded');
   assert.ok(
     !Object.values(model.tests).some((test) => test.name === 'g'),
@@ -329,6 +359,183 @@ test('a model built less than 20 hours ago is kept, and nothing is uploaded', ()
   assert.match(output, /^upload=false$/m);
   assert.match(stdout, /is fresh, nothing to do/);
   assert.ok(!calls.some((call) => call.path.includes('name=timings')));
+});
+
+const stored = (id, created, m) => ({
+  [MODELS]: { artifacts: [{ id, name: 'test-model', expired: false, created_at: created }] },
+  [ZIP(id)]: { zip: zip([['model.json', JSON.stringify(m)]]) },
+});
+const zipCalls = (calls, id) => calls.filter((call) => call.path === ZIP(id)).length;
+const quiet = { QUIET: 'probe/**' };
+
+test('a download that fails for a while is retried with backoff, honours retry-after, and the build takes every run', () => {
+  const { dir } = repo(tracked);
+  const clean = cliRun(dir, 'build', history(), quiet);
+  const fixture = history();
+  fixture[ZIP(30)] = { seq: [{ http: 503 }, { network: true }, fixture[ZIP(30)]] };
+  fixture[ZIP(80)] = { seq: [{ http: 502, headers: { 'retry-after': '7' } }, fixture[ZIP(80)]] };
+  fixture[ZIP(90)] = { seq: [{ ...fixture[ZIP(90)], blob: 503 }, fixture[ZIP(90)]] };
+  const { model, output, stdout, sleeps, calls } = cliRun(dir, 'build', fixture, quiet);
+  assert.match(output, /^upload=true$/m);
+  assert.deepEqual(sleeps, [2000, 2000, 4000, 7000]);
+  assert.equal(calls.filter((call) => call.path === `blob/${ZIP(90)}`).length, 2);
+  assert.equal(zipCalls(calls, 30), 3);
+  assert.match(stdout, /model: 37 tests, 6 new runs with 1 real failures/);
+  assert.doesNotMatch(stdout, /::warning/);
+  assert.deepEqual(model, clean.model);
+});
+
+test('a download that keeps failing stops the build before it and before an earlier run of the same commit, keeps what it took, and the next push resumes there although the model is fresh', () => {
+  const { dir } = repo(tracked);
+  const clean = cliRun(dir, 'build', history(), quiet);
+  const fixture = history();
+  const healthy = fixture[ZIP(70)];
+  fixture[ZIP(70)] = { http: 503 };
+  const first = cliRun(dir, 'build', fixture, quiet);
+  assert.match(first.output, /^upload=true$/m);
+  assert.equal(zipCalls(first.calls, 70), 5);
+  assert.deepEqual(first.sleeps, [2000, 4000, 8000, 16000]);
+  assert.equal(zipCalls(first.calls, 80), 0, 'nothing after the failed run is downloaded');
+  assert.equal(first.model.through, '2026-11-29T10:00:00Z', 'run 3 waits for its rerun, run 7');
+  assert.equal(first.model.week.length, 3);
+  assert.equal(first.model.pending, true);
+  assert.equal(first.model.complete, null);
+  assert.match(
+    first.stdout,
+    /::warning title=Test model::took 3 of 6 runs, through 2026-11-29T10:00:00Z, and stopped: GET repos\/o\/r\/actions\/artifacts\/70\/zip: 503 after 5 tries; the next push to main resumes there/
+  );
+  const resumed = { ...history(), ...stored(99, NOW, first.model) };
+  resumed[ZIP(70)] = healthy;
+  const second = cliRun(dir, 'build', resumed, quiet);
+  assert.match(second.output, /^upload=true$/m);
+  assert.doesNotMatch(second.stdout, /is fresh/);
+  for (const id of [60, 90, 20]) assert.equal(zipCalls(second.calls, id), 0, String(id));
+  for (const id of [30, 70, 80]) assert.equal(zipCalls(second.calls, id), 1, String(id));
+  assert.deepEqual(second.model, clean.model, 'the resumed model is the one a single build makes');
+  const none = history();
+  none[ZIP(60)] = { http: 500 };
+  const empty = cliRun(dir, 'build', none, quiet);
+  assert.doesNotMatch(empty.output, /upload=true/);
+  assert.match(empty.stdout, /::warning title=Test model::took 0 of 6 runs/);
+});
+
+test('a run whose artifact is gone (404 or 410) or unreadable is passed over, and the watermark moves past it', () => {
+  const { dir } = repo(tracked);
+  const fixture = history();
+  fixture[ZIP(60)] = { zip: Buffer.from('not a zip').toString('base64') };
+  fixture[ZIP(70)] = { http: 410 };
+  fixture[ZIP(80)] = { http: 404 };
+  const { model, stdout, calls, sleeps } = cliRun(dir, 'build', fixture, quiet);
+  assert.deepEqual(sleeps, []);
+  assert.equal(zipCalls(calls, 80), 1);
+  assert.equal(model.through, '2026-12-01T06:00:00.000Z');
+  assert.equal(model.pending, false);
+  assert.equal(model.week.length, 3);
+  assert.equal(model.tests[`${T('real')}\u0000p1`], undefined);
+  assert.match(stdout, /model: \d+ tests, 3 new runs with \d+ real failures \(3 runs gone\)/);
+});
+
+test('rate limits: an exhausted budget stops at once, retry-after is honoured within the job timeout, and the build leaves the repo part of its hourly budget', () => {
+  const { dir } = repo(tracked);
+  const reset = String(Math.floor(Date.now() / 1000) + 1800);
+  const limited = history();
+  limited[ZIP(20)] = {
+    http: 403,
+    headers: {
+      'x-ratelimit-limit': '1000',
+      'x-ratelimit-remaining': '0',
+      'x-ratelimit-reset': reset,
+    },
+  };
+  const primary = cliRun(dir, 'build', limited, quiet);
+  assert.equal(zipCalls(primary.calls, 20), 1);
+  assert.deepEqual(primary.sleeps, []);
+  assert.equal(primary.model.through, '2026-11-28T11:00:00Z');
+  assert.equal(primary.model.pending, true);
+  assert.match(
+    primary.stdout,
+    /stopped: GET repos\/o\/r\/actions\/artifacts\/20\/zip: 403 \(rate limited\)/
+  );
+
+  const secondary = history();
+  secondary[ZIP(20)] = {
+    seq: [{ http: 429, headers: { 'retry-after': '30' } }, secondary[ZIP(20)]],
+  };
+  const waited = cliRun(dir, 'build', secondary, quiet);
+  assert.deepEqual(waited.sleeps, [30000]);
+  assert.equal(waited.model.pending, false);
+
+  const later = history();
+  later[ZIP(20)] = { http: 429, headers: { 'retry-after': '3600' } };
+  const late = cliRun(dir, 'build', later, { ...quiet, TIMEOUT: '20' });
+  assert.deepEqual(late.sleeps, [], 'an hour does not fit in a 20-minute job');
+  assert.equal(zipCalls(late.calls, 20), 1);
+  assert.equal(late.model.through, '2026-11-28T11:00:00Z');
+
+  const plain = history();
+  plain[ZIP(20)] = { seq: [{ http: 429 }, plain[ZIP(20)]] };
+  assert.deepEqual(cliRun(dir, 'build', plain, quiet).sleeps, [60000]);
+
+  const forbidden = history();
+  forbidden[ZIP(20)] = { http: 403 };
+  const refused = cliRun(dir, 'build', forbidden, quiet);
+  assert.equal(zipCalls(refused.calls, 20), 1);
+  assert.match(
+    refused.stdout,
+    /stopped: GET repos\/o\/r\/actions\/artifacts\/20\/zip: 403; the next/
+  );
+
+  const budget = history();
+  budget[ZIP(60)].headers = { 'x-ratelimit-limit': '1000', 'x-ratelimit-remaining': '600' };
+  budget[ZIP(90)].headers = { 'x-ratelimit-limit': '1000', 'x-ratelimit-remaining': '399' };
+  const saved = cliRun(dir, 'build', budget, quiet);
+  assert.equal(zipCalls(saved.calls, 20), 0);
+  assert.equal(saved.model.through, '2026-11-28T11:00:00Z');
+  assert.equal(saved.model.pending, true);
+  assert.match(
+    saved.stdout,
+    /stopped: 399 of the repo's 1000 API requests left this hour, kept for its other jobs/
+  );
+});
+
+test('a model that exists but cannot be read is never replaced, a gone one gives way to the one before it, and a transient failure is retried', () => {
+  const { dir } = repo(tracked);
+  const previous = {
+    ...emptyModel(Date.parse('2026-11-30T00:00:00Z')),
+    through: '2026-11-30T00:00:00.000Z',
+    week: ['2026-11-29T00:00:00Z'],
+    since: '2026-11-29T00:00:00Z',
+  };
+  for (const broken of [{ [MODELS]: { http: 503 } }, { [ZIP(91)]: { http: 502 } }]) {
+    const fixture = { ...history(), ...stored(91, '2026-11-30T00:00:00Z', previous), ...broken };
+    const { output, stdout, calls } = cliRun(dir, 'build', fixture, quiet);
+    assert.match(output, /^upload=false$/m);
+    assert.doesNotMatch(output, /upload=true/);
+    assert.match(
+      stdout,
+      /::warning title=Test model::could not read the last test model, so it stays as it is: GET .*: 50\d after 5 tries/
+    );
+    assert.ok(!calls.some((call) => call.path.includes('name=timings')));
+  }
+  const listing = {
+    artifacts: [
+      { id: 92, name: 'test-model', expired: false, created_at: '2026-11-30T01:00:00Z' },
+      { id: 91, name: 'test-model', expired: false, created_at: '2026-11-30T00:00:00Z' },
+    ],
+  };
+  const fallback = {
+    ...history(),
+    ...stored(91, '2026-11-30T00:00:00Z', previous),
+    [MODELS]: listing,
+    [ZIP(92)]: { http: 404 },
+  };
+  fallback[ZIP(91)] = { seq: [{ http: 503 }, fallback[ZIP(91)]] };
+  const built = cliRun(dir, 'build', fallback, quiet);
+  assert.match(built.output, /^upload=true$/m);
+  assert.deepEqual(built.sleeps, [2000]);
+  assert.equal(built.model.since, '2026-11-29T00:00:00Z', 'the history goes on');
+  assert.equal(built.model.week.length, 4);
+  for (const id of [60, 90, 20]) assert.equal(zipCalls(built.calls, id), 0, String(id));
 });
 
 const day = (date) => `2026-${date}T00:00:00.000Z`;
@@ -597,6 +804,47 @@ test('select on a pull request takes the newest model built before the commit, r
   assert.match(broken.stdout, /::warning title=Test model::running every test/);
 });
 
+test('select retries once and briefly, never waits out a rate limit, and runs every test when the model cannot be read or is not complete yet', () => {
+  const { dir } = repo(['quiet', 'other'].map(T));
+  writeFileSync(join(dir, T('other')), 'changed\n');
+  commitAll(dir, 'pr');
+  git(dir, 'push', '-q', 'origin', 'HEAD:refs/heads/pr');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  const m = model([entry(T('quiet'), 'q'), entry(T('quiet'), 'q2'), entry(T('other'), 'o')]);
+  const fixture = (extra = {}, stored81 = m) => ({
+    [`repos/o/r/commits/${head}`]: { commit: { committer: { date: '2026-12-01T06:00:00Z' } } },
+    ...stored(81, '2026-12-01T00:00:00Z', stored81),
+    ...extra,
+  });
+  const env = { MODE: 'select', EVENT: 'pull_request', SHA: head, GITHUB_SHA: head, SAMPLE: '0' };
+  const flaky = fixture();
+  flaky[ZIP(81)] = { seq: [{ http: 503 }, flaky[ZIP(81)]] };
+  const retried = cliRun(dir, 'select', flaky, env);
+  assert.deepEqual(retried.sleeps, [1000]);
+  assert.deepEqual(retried.pick.skip, { [T('quiet')]: ['q', 'q2'] });
+  const down = cliRun(dir, 'select', fixture({ [MODELS]: { http: 503 } }), env);
+  assert.deepEqual(down.sleeps, [1000]);
+  assert.equal(down.calls.filter((call) => call.path === MODELS).length, 2);
+  assert.deepEqual(down.pick.skip, {});
+  assert.match(
+    down.stdout,
+    /::warning title=Test model::running every test \(GET .*: 503 after 2 tries\)/
+  );
+  const limited = cliRun(
+    dir,
+    'select',
+    fixture({ [MODELS]: { http: 429, headers: { 'retry-after': '30' } } }),
+    env
+  );
+  assert.deepEqual(limited.sleeps, []);
+  assert.deepEqual(limited.pick.skip, {});
+  const partial = cliRun(dir, 'select', fixture({}, { ...m, pending: true, complete: null }), env);
+  assert.deepEqual(partial.pick.skip, {});
+  assert.match(partial.stdout, /model: running every test \(the first model is not complete yet\)/);
+  const resumed = cliRun(dir, 'select', fixture({}, { ...m, pending: true, complete: NOW }), env);
+  assert.deepEqual(resumed.pick.skip, { [T('quiet')]: ['q', 'q2'] });
+});
+
 test('a prune that finds nothing, or fails, still uploads the model and waits a week', () => {
   const { dir } = repo(['heavy', 'cheap', 'mixed'].map(T));
   const quiet = pruneFixture();
@@ -624,6 +872,7 @@ test('a prune that finds nothing, or fails, still uploads the model and waits a 
 test('outside a git checkout the build warns and uploads nothing, and an unknown command prints its usage', async () => {
   const dir = temp('slicc-model-bare-');
   const { output, stdout } = cliRun(dir, 'build', {
+    [MODELS]: { artifacts: [] },
     'repos/o/r/actions/artifacts?name=timings&per_page=100&page=1': { artifacts: [] },
   });
   assert.match(stdout, /::warning title=Test model::git ls-files: /);
@@ -682,6 +931,7 @@ test('without settings the model reads GitHub, builds only, and uses the documen
     quiet: [],
     glob: 'test/integration/**/*.test.mjs',
     out: 'model',
+    timeout: 20,
   });
   assert.deepEqual(
     choose(model([entry(T('a'), 'quiet'), entry(T('a'), 'hot', { fail: day('11-30') })]), {

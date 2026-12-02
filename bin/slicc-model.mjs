@@ -26,6 +26,10 @@ const MAX_RUNS = 600;
 const MASS = 20;
 const MASS_SHARE = 0.05;
 const EVIDENCE = 3;
+const RESERVE = 0.4;
+const MARGIN = 180000;
+const BUILD = { tries: 5, backoff: 2000, timeout: 60000 };
+const SELECT = { tries: 2, backoff: 1000, timeout: 15000, span: 10000 };
 const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
 const TESTCASE = /<testcase\b((?:[^"'>]|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
 const BOT = ['github-actions[bot]', '41898282+github-actions[bot]@users.noreply.github.com'];
@@ -205,6 +209,8 @@ export function emptyModel(now) {
     through: null,
     since: null,
     pruned: null,
+    pending: false,
+    complete: null,
     week: [],
     tests: {},
     files: {},
@@ -382,8 +388,39 @@ export function plan(model, options) {
   return { remove: remove.sort(order), partial: partial.sort(order) };
 }
 
+class Failure extends Error {
+  constructor(message, kind) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function verdict({ status, headers }, attempt, policy, blob) {
+  const after = headers.get('retry-after');
+  const wait = after && /^\d+$/.test(after) ? Number(after) * 1000 : undefined;
+  const backoff = policy.backoff * 2 ** (attempt - 1);
+  if (status === 404 || status === 410) return { kind: 'gone' };
+  if (blob) return { kind: 'failed', wait: backoff };
+  if (status === 403 || status === 429) {
+    if (headers.get('x-ratelimit-remaining') === '0') return { kind: 'limited' };
+    if (wait !== undefined) return { kind: 'limited', wait };
+    if (status === 429) return { kind: 'limited', wait: 60000 * 2 ** (attempt - 1) };
+  }
+  if (status === 408 || status >= 500) return { kind: 'failed', wait: wait ?? backoff };
+  return { kind: 'failed' };
+}
+
+function note(ctx, headers) {
+  const limit = Number(headers.get('x-ratelimit-limit'));
+  const remaining = headers.get('x-ratelimit-remaining');
+  if (limit > 0 && remaining !== null) ctx.budget = { limit, remaining: Number(remaining) };
+}
+
 function client(ctx) {
-  return async (method, path, payload) => {
+  const policy = ctx.policy ?? BUILD;
+  const send = async (method, path, payload) => {
     const response = await fetch(`${ctx.api}/${path}`, {
       method,
       headers: {
@@ -393,11 +430,41 @@ function client(ctx) {
         ...(payload ? { 'content-type': 'application/json' } : {}),
       },
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(60000),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(policy.timeout),
     });
-    if (!response.ok) throw new Error(`${method} ${path}: ${response.status}`);
-    if (response.status === 204) return null;
-    return path.endsWith('/zip') ? Buffer.from(await response.arrayBuffer()) : response.json();
+    note(ctx, response.headers);
+    const location = response.headers.get('location');
+    if (response.status < 300 || response.status >= 400 || !location) return { response };
+    return {
+      response: await fetch(location, { signal: AbortSignal.timeout(policy.timeout) }),
+      blob: true,
+    };
+  };
+  const attempt = async (method, path, payload, tries) => {
+    try {
+      const { response, blob } = await send(method, path, payload);
+      if (response.ok && path.endsWith('/zip'))
+        return { value: Buffer.from(await response.arrayBuffer()) };
+      if (response.ok) return { value: await response.json() };
+      return { ...verdict(response, tries, policy, blob), why: response.status };
+    } catch (error) {
+      return { kind: 'failed', wait: policy.backoff * 2 ** (tries - 1), why: error.message };
+    }
+  };
+  return async (method, path, payload) => {
+    for (let tries = 1; ; tries++) {
+      const result = await attempt(method, path, payload, tries);
+      if ('value' in result) return result.value;
+      const { kind, wait, why } = result;
+      const last = tries >= policy.tries || wait === undefined || method !== 'GET';
+      if (last || Date.now() + wait > ctx.deadline) {
+        const more =
+          kind === 'limited' ? ' (rate limited)' : tries > 1 ? ` after ${tries} tries` : '';
+        throw new Failure(`${method} ${path}: ${why}${more}`, kind);
+      }
+      await sleep(wait);
+    }
   };
 }
 
@@ -424,10 +491,15 @@ async function latestModel(call, ctx, before = Number.POSITIVE_INFINITY) {
   const found = (await artifacts(call, ctx, MODEL)).sort(
     (a, b) => at(b.created_at) - at(a.created_at)
   );
-  const artifact = found.find((candidate) => at(candidate.created_at) <= before) ?? found.at(-1);
-  if (!artifact) return undefined;
-  const model = await loadModel(call, ctx, artifact);
-  return model ? { model, artifact } : undefined;
+  const chosen = found.find((candidate) => at(candidate.created_at) <= before) ?? found.at(-1);
+  for (const artifact of Number.isFinite(before) ? [chosen].filter(Boolean) : found) {
+    const model = await loadModel(call, ctx, artifact).catch((error) => {
+      if (error.kind === 'gone' && !Number.isFinite(before)) return undefined;
+      throw error;
+    });
+    if (model) return { model, artifact };
+  }
+  return undefined;
 }
 
 function git(args, options = {}) {
@@ -455,6 +527,7 @@ export function context(env) {
     quiet: globs(env.QUIET),
     glob: env.GLOB || 'test/integration/**/*.test.mjs',
     out: env.OUT || 'model',
+    timeout: Number(env.TIMEOUT || 20),
   };
 }
 
@@ -477,7 +550,67 @@ async function timings(call, ctx, through, cutoff, fresh) {
         artifact.workflow_run?.head_repository_id === artifact.workflow_run?.repository_id
     )
     .sort((a, b) => at(a.created_at) - at(b.created_at));
-  return fresh ? usable.slice(-MAX_RUNS) : usable.slice(0, MAX_RUNS);
+  return fresh ? usable.slice(-MAX_RUNS) : usable;
+}
+
+function short(ctx) {
+  const { limit, remaining } = ctx.budget ?? {};
+  if (limit && remaining < limit * RESERVE)
+    return `${remaining} of the repo's ${limit} API requests left this hour, kept for its other jobs`;
+  if (Date.now() > ctx.deadline) return 'out of time for this job';
+  return '';
+}
+
+export function boundary(list, stop) {
+  const sha = (artifact) => artifact.workflow_run?.head_sha;
+  const later = list.slice(stop);
+  let end = list
+    .slice(0, stop)
+    .findIndex((artifact) =>
+      later.some(
+        (next) =>
+          sha(next) === sha(artifact) && at(next.created_at) - at(artifact.created_at) <= SETTLE
+      )
+    );
+  if (end < 0) end = stop;
+  while (end > 0 && end < list.length && list[end - 1].created_at === list[end].created_at) end--;
+  return end;
+}
+
+function entriesOf(zip) {
+  try {
+    return unzip(zip);
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchRuns(call, ctx, list, locate) {
+  const runs = [];
+  const gone = [];
+  for (const [index, artifact] of list.slice(0, MAX_RUNS).entries()) {
+    const why = short(ctx);
+    if (why) return { runs, gone, stop: index, why };
+    const zip = await call('GET', `repos/${ctx.repo}/actions/artifacts/${artifact.id}/zip`).catch(
+      (error) => error
+    );
+    if (zip instanceof Error && zip.kind !== 'gone')
+      return { runs, gone, stop: index, why: zip.message };
+    const entries = zip instanceof Error ? undefined : entriesOf(zip);
+    if (!entries) {
+      gone.push(index);
+      continue;
+    }
+    const meta = {
+      id: artifact.workflow_run?.id,
+      sha: artifact.workflow_run?.head_sha,
+      branch: artifact.workflow_run?.head_branch,
+      created: artifact.created_at,
+    };
+    runs.push({ ...readRun(entries, meta, locate), index });
+  }
+  const stop = Math.min(list.length, MAX_RUNS);
+  return { runs, gone, stop, why: stop < list.length ? `at most ${MAX_RUNS} runs a build` : '' };
 }
 
 async function absorbRuns(call, ctx, model) {
@@ -485,17 +618,9 @@ async function absorbRuns(call, ctx, model) {
   const through = model.through ? at(model.through) : ctx.now - HISTORY * DAY;
   const list = await timings(call, ctx, through, cutoff, !model.through);
   const locate = locator(git(['ls-files', '-z']).split('\0').filter(Boolean));
-  const runs = [];
-  for (const artifact of list) {
-    const zip = await call('GET', `repos/${ctx.repo}/actions/artifacts/${artifact.id}/zip`);
-    const meta = {
-      id: artifact.workflow_run?.id,
-      sha: artifact.workflow_run?.head_sha,
-      branch: artifact.workflow_run?.head_branch,
-      created: artifact.created_at,
-    };
-    runs.push(readRun(unzip(zip), meta, locate));
-  }
+  const fetched = await fetchRuns(call, ctx, list, locate);
+  const end = boundary(list, fetched.stop);
+  const runs = fetched.runs.filter((run) => run.index < end);
   const passed = passes(runs);
   let real = 0;
   for (const run of runs) {
@@ -503,27 +628,50 @@ async function absorbRuns(call, ctx, model) {
     real += failures.size;
     absorb(model, run, failures);
   }
-  model.through = list.length === MAX_RUNS ? list.at(-1).created_at : iso(cutoff);
-  return { runs: runs.length, real };
+  if (end === list.length) model.through = iso(cutoff);
+  else if (end > 0) model.through = list[end - 1].created_at;
+  model.pending = end < list.length;
+  const gone = fetched.gone.filter((index) => index < end).length;
+  return { runs: runs.length, real, gone, end, total: list.length, why: fetched.why };
 }
 
 export async function build(env = process.env) {
   const ctx = context(env);
+  ctx.deadline = Date.now() + Math.max(60000, ctx.timeout * 60000 - MARGIN);
   const call = client(ctx);
-  const previous = await latestModel(call, ctx).catch((error) => {
-    console.log(`model: no earlier model (${error.message})`);
-    return undefined;
-  });
+  let previous;
+  try {
+    previous = await latestModel(call, ctx);
+  } catch (error) {
+    console.log(
+      `::warning title=Test model::could not read the last test model, so it stays as it is: ${error.message}`
+    );
+    output(env, 'upload=false');
+    return 0;
+  }
+  if (!previous) console.log('model: no earlier model, building the first one');
   const due = (model) =>
-    ctx.mode === 'prune' && (!model?.pruned || ctx.now - at(model.pruned) >= WEEK);
-  if (previous && ctx.now - at(previous.model.built) < FRESH && !due(previous.model)) {
+    ctx.mode === 'prune' &&
+    !model?.pending &&
+    (!model?.pruned || ctx.now - at(model.pruned) >= WEEK);
+  const resume = previous?.model.pending;
+  if (previous && !resume && ctx.now - at(previous.model.built) < FRESH && !due(previous.model)) {
     console.log(`model: the model built ${previous.model.built} is fresh, nothing to do`);
     output(env, 'upload=false');
     return 0;
   }
   const model = previous?.model ?? emptyModel(ctx.now);
-  const { runs, real } = await absorbRuns(call, ctx, model);
+  const result = await absorbRuns(call, ctx, model);
+  if (result.why)
+    console.log(
+      `::warning title=Test model::took ${result.end} of ${result.total} runs, through ${model.through ?? 'none'}, and stopped: ${result.why}; the next push to main resumes there`
+    );
+  if (result.end === 0 && result.total > 0) {
+    output(env, 'upload=false');
+    return 0;
+  }
   model.built = iso(ctx.now);
+  if (!model.pending) model.complete = model.built;
   tidy(model, ctx.now);
   if (due(model)) {
     await prune(model, ctx, call, env).catch((error) => {
@@ -534,8 +682,9 @@ export async function build(env = process.env) {
   mkdirSync(ctx.out, { recursive: true });
   writeFileSync(join(ctx.out, 'model.json'), `${JSON.stringify(model)}\n`);
   output(env, 'upload=true');
+  const gone = result.gone ? ` (${result.gone} runs gone)` : '';
   console.log(
-    `model: ${Object.keys(model.tests).length} tests, ${runs} new runs with ${real} real failures, history since ${model.since ?? 'now'}, through ${model.through}`
+    `model: ${Object.keys(model.tests).length} tests, ${result.runs} new runs with ${result.real} real failures${gone}, history since ${model.since ?? 'now'}, through ${model.through}`
   );
   return 0;
 }
@@ -563,7 +712,7 @@ function summary(pick, model) {
 }
 
 export async function select(env = process.env) {
-  const ctx = context(env);
+  const ctx = { ...context(env), policy: SELECT, deadline: Date.now() + SELECT.span };
   const pick = {
     version: 1,
     event: env.EVENT,
@@ -589,6 +738,10 @@ export async function select(env = process.env) {
       : `${env.EVENT === 'pull_request' ? `test-model is ${ctx.mode}` : 'not a pull request'}`;
     const found = selecting ? await pickModel(client(ctx), ctx, env.SHA) : undefined;
     model = found?.model;
+    if (model?.pending && !model.complete) {
+      pick.why = 'the first model is not complete yet';
+      model = undefined;
+    }
     if (model) {
       pick.model = { artifact: found.artifact.id, built: model.built };
       Object.assign(
