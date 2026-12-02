@@ -49,6 +49,7 @@
     "slicc-lint-comments": "bin/slicc-lint-comments.sh",
     "slicc-memory-peak": "bin/slicc-memory-peak.sh",
     "slicc-minidump": "bin/slicc-minidump.mjs",
+    "slicc-model": "bin/slicc-model.mjs",
     "slicc-no-unit-tests": "bin/slicc-no-unit-tests.sh",
     "slicc-unit-cover": "bin/slicc-unit-cover.mjs"
   },

@@ -103,7 +103,7 @@ function api({ queued = [], pulls = [], timings = [], perRun = {}, zips = {} }) 
   return fixture;
 }
 
-function split(fixture, total = 2) {
+function split(fixture, total = 2, pick = undefined) {
   const dir = mkdtempSync(join(tmpdir(), 'slicc-split-'));
   dirs.push(dir);
   mkdirSync(join(dir, 'test/integration'), { recursive: true });
@@ -112,6 +112,7 @@ function split(fixture, total = 2) {
   writeFileSync(join(dir, 'api.json'), JSON.stringify(fixture));
   writeFileSync(join(dir, 'mock.mjs'), mock);
   writeFileSync(join(dir, 'output'), '');
+  if (pick) writeFileSync(join(dir, 'pick.json'), JSON.stringify(pick));
   const step = steps(job('lint')).find((s) => s.includes('id: split'));
   const lines = step.split('\n');
   const script = lines
@@ -134,6 +135,7 @@ function split(fixture, total = 2) {
       GITHUB_RUN_ID: '999',
       GITHUB_OUTPUT: join(dir, 'output'),
       RUNNER_TEMP: dir,
+      PICK: join(dir, 'pick.json'),
     },
   });
   assert.equal(result.status, 0, result.stderr);
@@ -148,6 +150,7 @@ function split(fixture, total = 2) {
   );
   const calls = readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
   return {
+    files: out.files.map((f) => f.slice(17, 18)),
     shards: out.split.map((s) =>
       s
         .split('\n')
@@ -370,4 +373,41 @@ test('integration uploads the run timings as one artifact, and lint reads earlie
   assert.doesNotMatch(job('lint'), /action-download-artifact/);
   assert.match(job('lint'), /GH_TOKEN: \$\{\{ github\.token \}\}\n/);
   assert.match(job('lint'), /permissions:\n {6}contents: read\n {6}actions: read\n/);
+});
+
+test('the test model leaves out the files it skips whole and weighs the rest by the share of their time it keeps', () => {
+  const fixture = api({
+    queued: [run(3, 'merge_group')],
+    timings: [artifact(30, 'timings', 3)],
+    zips: {
+      30: [
+        [
+          'junit-0/0-1.times',
+          times([
+            ['a', 100],
+            ['b', 100],
+            ['c', 60],
+            ['d', 10],
+          ]),
+        ],
+        [
+          'junit-0/0.retry.xml',
+          '<testcase name="x" file="/w/test/integration/d.test.mjs" time="500"/>',
+        ],
+      ],
+    },
+  });
+  const { files, shards, stderr } = split(fixture, 2, {
+    drop: ['test/integration/b.test.mjs'],
+    share: { 'test/integration/a.test.mjs': 0.2 },
+  });
+  assert.deepEqual(files, ['a', 'c', 'd']);
+  assert.deepEqual(shards, [['c'], ['a', 'd']]);
+  assert.match(stderr, /shard 0: 1 files, ~60 s\nshard 1: 2 files, ~30 s\n/);
+  assert.match(
+    stderr,
+    /the test model leaves out 1 files whose tests it skips: test\/integration\/b\.test\.mjs\n/
+  );
+  const plain = split(fixture);
+  assert.deepEqual(plain.files, ['a', 'b', 'c', 'd']);
 });

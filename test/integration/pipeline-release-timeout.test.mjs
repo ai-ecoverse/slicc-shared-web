@@ -135,6 +135,7 @@ test('every other job keeps its own timeout', () => {
     windows: '${{ inputs.timeout-minutes }}',
     flaky: '${{ inputs.timeout-minutes }}',
     downloads: '${{ inputs.timeout-minutes }}',
+    model: '${{ inputs.timeout-minutes }}',
     reviewer: '${{ inputs.review-timeout-minutes }}',
   };
   for (const [name, lines] of Object.entries(all)) {
