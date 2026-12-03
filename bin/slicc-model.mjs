@@ -137,10 +137,15 @@ function sampledKeys(pick) {
   );
 }
 
-function reports(text, target, locate) {
+const PICKED = /<skipped\b[^>]*\bmessage="slicc-model: /;
+
+function reports(text, target, locate, whole) {
+  const picked = PICKED.test(text);
   for (const testcase of testcases(text)) {
     const file = locate(testcase.file);
-    if (file && testcase.status !== 'skip') record(target, file, testcase);
+    if (!file || testcase.status === 'skip') continue;
+    record(target, file, testcase);
+    if (!picked) whole?.add(keyOf(file, testcase.name));
   }
 }
 
@@ -156,12 +161,13 @@ export function readRun(entries, meta, locate) {
   const first = new Map();
   const retry = new Map();
   const walls = new Map();
+  const whole = new Set();
   let pick;
   for (const [name, text] of entries) {
     if (name.endsWith('pick.json')) pick = parsePick(text);
     else if (name.endsWith('.times')) times(text, locate, walls);
     else if (name.endsWith('.retry.xml')) reports(text, retry, locate);
-    else if (name.endsWith('.xml')) reports(text, first, locate);
+    else if (name.endsWith('.xml')) reports(text, first, locate, whole);
   }
   const queued = (meta.branch ?? '').startsWith('gh-readonly-queue/');
   return {
@@ -169,7 +175,7 @@ export function readRun(entries, meta, locate) {
     event: pick?.event ?? (queued ? 'merge_group' : 'pull_request'),
     changed: new Set(pick?.changed ?? []),
     sample: Number(pick?.sample) || 0,
-    sampled: sampledKeys(pick),
+    sampled: new Set([...sampledKeys(pick)].filter((key) => !whole.has(key))),
     first,
     retry,
     walls,

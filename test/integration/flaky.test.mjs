@@ -17,6 +17,7 @@ import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { commit, commitAll, initFixtureRepo } from '@ai-ecoverse/slicc-shared-web/testing';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -88,21 +89,27 @@ before(async () => {
       };
       api.calls.push(call);
       const [status, answer] = api.answer(call);
-      res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(answer ?? {}));
+      const raw = Buffer.isBuffer(answer);
+      res.writeHead(status, { 'content-type': raw ? 'application/zip' : 'application/json' });
+      res.end(raw ? answer : JSON.stringify(answer ?? {}));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 });
 after(() => server.close());
 
-function github({ issues = [], refuse = false } = {}) {
+function github({ issues = [], refuse = false, artifacts = [] } = {}) {
   const state = {
     issues: issues.map((issue) => ({ labels: [], state: 'open', ...issue })),
     calls: [],
   };
   state.answer = ({ method, path, query, body }) => {
     if (refuse) return [403, { message: 'Resource not accessible by integration' }];
+    if (method === 'GET' && path === '/repos/o/r/actions/runs/42/artifacts')
+      return [200, { artifacts: artifacts.map(({ zip: _, ...artifact }) => artifact) }];
+    const archive = /^\/repos\/o\/r\/actions\/artifacts\/(\d+)\/zip$/.exec(path);
+    const stored = archive && artifacts.find((artifact) => artifact.id === Number(archive[1]));
+    if (method === 'GET' && stored) return [200, stored.zip];
     const issue = /^\/repos\/o\/r\/issues\/(\d+)/.exec(path);
     const found = issue && state.issues.find((entry) => entry.number === Number(issue[1]));
     if (method === 'GET' && path === '/repos/o/r/issues') {
@@ -148,6 +155,7 @@ const FIXTURES = {
   skips: `import { test } from 'node:test';\ntest('skips on retry', { skip: ${retried} }, () => { throw new Error('first'); });\n`,
   cancels: `import { before, describe, it } from 'node:test';\ndescribe('cancels on retry', () => {\n  before(() => { if (${retried}) throw new Error('hook'); });\n  it('runs', () => { if (!(${retried})) throw new Error('first'); });\n});\n`,
   empty: `import { test } from 'node:test';\nif (!(${retried})) test('registers nothing on retry', () => { throw new Error('first'); });\n`,
+  order: `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nlet written = false;\ntest('writes', () => {\n  written = true;\n});\ntest('reads', () => assert.ok(written, 'nothing written'));\n`,
   slow: `import { test } from 'node:test';\ntest('hangs on retry', async () => {\n  if (!(${retried})) throw new Error('first');\n  await new Promise((resolve) => setTimeout(resolve, 60000));\n});\n`,
 };
 
@@ -203,6 +211,8 @@ async function shard(
     sha = 'cafe',
     minutes = 20,
     test: command = 'node --test test/integration/*.test.mjs',
+    pick = '',
+    attempt = 1,
   } = {}
 ) {
   const files = testFiles(dir);
@@ -221,7 +231,8 @@ async function shard(
     TIMEOUT_MINUTES: String(minutes),
     RUNNER_TEMP: join(dir, 'tmp'),
     RUNNER_NAME: 'fixture-runner',
-    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_RUN_ATTEMPT: String(attempt),
+    SLICC_TEST_PICK: pick,
   });
 }
 
@@ -250,7 +261,10 @@ async function integration(dir, { flaky = '', sha = 'cafe' } = {}) {
   });
 }
 
-async function report(dir, { flaky = '', event = 'pull_request', branch = 'feature' } = {}) {
+async function report(
+  dir,
+  { flaky = '', event = 'pull_request', branch = 'feature', attempt = 1 } = {}
+) {
   const summary = join(dir, 'tmp/summary.md');
   const run = await sh(step('flaky', 'name: Flaky report'), dir, {
     ...base(),
@@ -260,7 +274,7 @@ async function report(dir, { flaky = '', event = 'pull_request', branch = 'featu
     GITHUB_SERVER_URL: 'https://github.test',
     GITHUB_REPOSITORY: 'o/r',
     GITHUB_RUN_ID: '42',
-    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_RUN_ATTEMPT: String(attempt),
     GITHUB_EVENT_NAME: event,
     GITHUB_HEAD_REF: branch,
     GITHUB_STEP_SUMMARY: summary,
@@ -524,4 +538,114 @@ test('no issue is filed for a flip whose file is a directory', async () => {
     JSON.stringify(state.calls)
   );
   assert.match(log, /flaky: test\/integration › TestGuardHolds: not filed: it names no test file/);
+});
+
+function zip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, body] of entries) {
+    const data = Buffer.from(body);
+    const packed = deflateRawSync(data);
+    const named = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc32(data), 14);
+    local.writeUInt32LE(packed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(named.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc32(data), 16);
+    central.writeUInt32LE(packed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(named.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, named, packed);
+    centrals.push(central, named);
+    offset += 30 + named.length + packed.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+test('a test that fails only while the model skips one before it fails its retry too, and is not filed as flaky when a re-run passes the whole file', async () => {
+  const dir = fixture({ order: 'order', steady: 'steady' });
+  const { flaky, sha } = await plan(dir);
+  const pick = join(dir, 'tmp/pick.json');
+  writeFileSync(
+    pick,
+    JSON.stringify({ sha, skip: { 'test/integration/order.test.mjs': ['writes'] } })
+  );
+  const first = await shard(dir, { flaky, sha, pick });
+  assert.equal(first.status, 1, first.out);
+  assert.match(first.out, /flaky: shard 0: rerunning test\/integration\/order\.test\.mjs/);
+  assert.equal(record(dir).rows.find((row) => row.name === 'reads').kind, 'failure');
+  const failed = join(dir, 'tmp/slicc-flaky/failed/failed-0-1.json');
+  const list = JSON.parse(readFileSync(failed, 'utf8'));
+  assert.deepEqual(
+    list.failed.map(({ name, picked }) => [name, picked]),
+    [['reads', 1]]
+  );
+  rmSync(join(dir, 'junit'), { recursive: true, force: true });
+  rmSync(join(dir, 'tmp/slicc-flaky'), { recursive: true, force: true });
+  const again = await shard(dir, { flaky, sha, attempt: 2 });
+  assert.equal(again.status, 0, again.out);
+  const state = github({
+    artifacts: [
+      {
+        id: 7,
+        name: 'failed-0-1',
+        expired: false,
+        zip: zip([['failed-0-1.json', JSON.stringify(list)]]),
+      },
+    ],
+  });
+  const { log, summary } = await report(dir, { flaky, attempt: 2 });
+  assert.equal(posted(state, 'POST', '/repos/o/r/issues').length, 0, log);
+  assert.match(
+    summary,
+    /\| `test\/integration\/order\.test\.mjs` › reads \| 0 \| failed on attempt 1 with 1 test of its file skipped by the test model, then passed on attempt 2 \| not filed: it likely depends on a test the model skipped \|/
+  );
+});
+
+test('a test that failed on an earlier attempt with nothing skipped and passes now is still filed', async () => {
+  const dir = fixture({ steady: 'steady' });
+  const { flaky, sha } = await plan(dir);
+  await shard(dir, { flaky, sha, attempt: 2 });
+  const list = {
+    shard: '0',
+    attempt: 1,
+    sha,
+    failed: [
+      {
+        file: 'test/integration/steady.test.mjs',
+        name: 'passes',
+        key: id('test/integration/steady.test.mjs', 'passes'),
+        error: 'boom',
+      },
+    ],
+  };
+  const state = github({
+    artifacts: [
+      {
+        id: 8,
+        name: 'failed-0-1',
+        expired: false,
+        zip: zip([['failed-0-1.json', JSON.stringify(list)]]),
+      },
+    ],
+  });
+  const { summary } = await report(dir, { flaky, attempt: 2 });
+  const [created] = posted(state, 'POST', '/repos/o/r/issues');
+  assert.equal(created?.body.title, 'flaky: steady.test.mjs › passes', summary);
+  assert.match(summary, /failed on attempt 1, then passed on attempt 2 \|/);
 });

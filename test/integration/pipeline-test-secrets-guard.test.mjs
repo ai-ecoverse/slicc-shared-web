@@ -88,7 +88,7 @@ const today = {
   SHA: '${{ github.event.pull_request.head.sha || github.sha }}',
   TIMEOUT_MINUTES: '${{ inputs.timeout-minutes }}',
   SLICC_TEST_PICK:
-    "${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && format('{0}/pick/pick.json', runner.temp) || '' }}",
+    "${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && github.run_attempt == '1' && format('{0}/pick/pick.json', runner.temp) || '' }}",
 };
 const todayScript = '7dd4a127172b35be7009c272a236bdb55774383d0bdcfd56d617c9682b4ab360';
 const command =

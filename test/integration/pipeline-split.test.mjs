@@ -138,6 +138,7 @@ function split(fixture, total = 2, pick = undefined, extra = {}) {
       PICK: join(dir, 'pick.json'),
       TARGET: '0',
       MAX: '20',
+      ATTEMPT: '1',
       ...extra,
     },
   });
@@ -415,6 +416,15 @@ test('the test model leaves out the files it skips whole and weighs the rest by 
   );
   const plain = split(fixture);
   assert.deepEqual(plain.files, ['a', 'b', 'c', 'd']);
+  const again = split(
+    fixture,
+    2,
+    { drop: ['test/integration/b.test.mjs'], share: { 'test/integration/a.test.mjs': 0.2 } },
+    { ATTEMPT: '2' }
+  );
+  assert.deepEqual(again.files, ['a', 'c', 'd'], 'a re-run keeps the dropped files out');
+  assert.deepEqual(again.shards, [['a'], ['c', 'd']], 'and weighs the rest whole, as it runs them');
+  assert.match(again.stderr, /shard 0: 1 files, ~100 s\nshard 1: 2 files, ~70 s\n/);
 });
 
 const concurrent = () =>

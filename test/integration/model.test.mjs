@@ -81,6 +81,8 @@ const junit = (rows) =>
       if (status === 'fail')
         return `${head}><failure type="testCodeFailure" message="x"/></testcase>`;
       if (status === 'skip') return `${head}><skipped type="skipped" message="m"/></testcase>`;
+      if (status === 'model')
+        return `${head}><skipped type="skipped" message="slicc-model: no real failure in 30 days and not sampled for s3"/></testcase>`;
       return `${head}/>`;
     })
     .join('\n')}\n</testsuites>`;
@@ -261,7 +263,7 @@ function history() {
             ['flaky', 'f1', 'fail'],
             ['flaky', 'f2', 'fail'],
             ['edited', 'e1', 'fail'],
-            ['quiet', 'q2', 'skip'],
+            ['quiet', 'q2', 'model'],
           ]),
         ],
         ['junit-0/0.retry.xml', junit([['flaky', 'f1', 'pass']])],
@@ -1093,4 +1095,56 @@ test('a test reported twice in one run fails if either report failed, and a miss
     status: 'fail',
   });
   assert.equal(run.event, 'pull_request');
+});
+
+test('a sampled test counts as many runs only in a report the pick skipped tests in, so a re-run that ran whole files counts it once', () => {
+  const pick = JSON.stringify({ event: 'pull_request', sample: 0.1, sampled: { [T('a')]: ['s'] } });
+  const locate = (path) => path.slice(ROOT.length + 1);
+  const picked = readRun(
+    [
+      [
+        'junit-0/0.xml',
+        junit([
+          ['a', 's', 'pass'],
+          ['a', 'q', 'model'],
+        ]),
+      ],
+      ['pick/pick.json', pick],
+    ],
+    { branch: 'feature' },
+    locate
+  );
+  assert.deepEqual([...picked.sampled], [`${T('a')}\u0000s`]);
+  const whole = readRun(
+    [
+      [
+        'junit-0/0.xml',
+        junit([
+          ['a', 's', 'pass'],
+          ['a', 'q', 'pass'],
+        ]),
+      ],
+      ['junit-1/1.xml', junit([['b', 'x', 'model']])],
+      ['pick/pick.json', pick],
+    ],
+    { branch: 'feature' },
+    locate
+  );
+  assert.deepEqual([...whole.sampled], []);
+  assert.equal(whole.first.size, 2);
+  const own = readRun(
+    [
+      [
+        '0.xml',
+        junit([
+          ['a', 's', 'pass'],
+          ['a', 'q', 'skip'],
+        ]),
+      ],
+      ['pick/pick.json', pick],
+    ],
+    { branch: 'feature' },
+    locate
+  );
+  assert.deepEqual([...own.sampled], [], 'a skip of its own is not the pick');
 });
