@@ -1,4 +1,5 @@
-import { appendFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type } from './server.mjs';
@@ -62,9 +63,14 @@ async function save(file, body) {
     await unblock(dir);
     await mkdir(dir, { recursive: true });
   });
-  const partial = new URL(`${file.href}.${process.pid}`);
-  await writeFile(partial, body);
-  await rename(partial, file);
+  const partial = new URL(`${file.href}.${process.pid}.${randomUUID()}`);
+  try {
+    await writeFile(partial, body);
+    await rename(partial, file);
+  } catch (error) {
+    await rm(partial, { force: true }).catch(ignore);
+    throw error;
+  }
   return body;
 }
 

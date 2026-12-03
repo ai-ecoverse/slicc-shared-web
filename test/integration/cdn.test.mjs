@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -201,3 +201,102 @@ test('a test process lists each tarball and versioned CDN file it served once, i
   await listed('gone');
   assert.equal(await readFile(list, 'utf8').catch((error) => error.code), 'ENOENT');
 });
+
+const racing = `
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+const { rename, writeFile } = fs;
+const waiting = [];
+fs.rename = async (...args) => {
+  if (process.env.FAIL === 'rename' && waiting.length === 0) {
+    waiting.push(null);
+    throw Object.assign(new Error('EACCES: rename refused'), { code: 'EACCES' });
+  }
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2000);
+    waiting.push(() => { clearTimeout(timer); resolve(); });
+    if (waiting.filter(Boolean).length === Number(process.env.COUNT)) for (const go of waiting) go?.();
+  });
+  return rename(...args);
+};
+fs.writeFile = async (file, body, ...rest) => {
+  await writeFile(file, body, ...rest);
+  if (process.env.FAIL === 'write' && !fs.failed) {
+    fs.failed = true;
+    throw Object.assign(new Error('ENOSPC: disk full'), { code: 'ENOSPC' });
+  }
+};
+syncBuiltinESMExports();
+const { cdn, download } = await import(process.env.HARNESS);
+let calls = 0;
+globalThis.fetch = async (url) => {
+  calls++;
+  return new Response('body of ' + new URL(url).pathname.split('/').pop());
+};
+const sent = [];
+let handler;
+const cdp = { on: (fn) => { handler = fn; }, send: async (method, params) => { sent.push({ method, ...params }); } };
+await cdn(cdp, ['https://registry.npmjs.org/']);
+const url = process.env.URL;
+const first = process.env.FAIL ? [String(await download(url).catch((error) => error.message))] : [];
+const ids = Array.from({ length: Number(process.env.COUNT) }, (_, i) => 'r' + i);
+await Promise.all(ids.map((requestId) => handler({ method: 'Fetch.requestPaused', params: { requestId, request: { url } } })));
+const answers = sent.filter(({ method }) => method !== 'Fetch.enable').map(({ method, requestId, responseCode, body }) =>
+  [method, requestId, responseCode, body && Buffer.from(body, 'base64').toString()]);
+console.log(JSON.stringify({ first, answers: answers.sort((a, b) => a[1].localeCompare(b[1])), calls }));
+`;
+
+async function race(fail, count = 4) {
+  const cwd = await mkdtemp(join(tmpdir(), 'slicc-cdn-'));
+  dirs.push(cwd);
+  const list = join(cwd, 'shard.downloads');
+  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', racing], {
+    cwd,
+    env: {
+      ...process.env,
+      HARNESS: harness,
+      URL: unscopedTarball,
+      COUNT: String(count),
+      FAIL: fail,
+      SLICC_TEST_DOWNLOADS: list,
+    },
+  });
+  const dir = join(cwd, 'node_modules/.cache/slicc-harness/cdn/registry.npmjs.org/left-pad/-');
+  const cached = await readdir(dir);
+  const body = await readFile(join(dir, 'left-pad-1.3.0.tgz'), 'utf8');
+  return { ...JSON.parse(stdout), cached, body, listed: await readFile(list, 'utf8') };
+}
+
+function served(count) {
+  return Array.from({ length: count }, (_, i) => [
+    'Fetch.fulfillRequest',
+    `r${i}`,
+    200,
+    'body of left-pad-1.3.0.tgz',
+  ]);
+}
+
+test('paused requests for one uncached tarball, downloaded at once in one process, are all served and cache it once', async () => {
+  assert.deepEqual(await race(''), {
+    first: [],
+    answers: served(4),
+    calls: 4,
+    cached: ['left-pad-1.3.0.tgz'],
+    body: 'body of left-pad-1.3.0.tgz',
+    listed: `${unscopedTarball}\n`,
+  });
+});
+
+for (const fail of ['write', 'rename']) {
+  test(`a download whose cache ${fail} fails leaves no partial file, and the next downloads of it succeed`, async () => {
+    const { first, ...rest } = await race(fail, 3);
+    assert.match(first[0], fail === 'write' ? /ENOSPC/ : /EACCES/);
+    assert.deepEqual(rest, {
+      answers: served(3),
+      calls: 4,
+      cached: ['left-pad-1.3.0.tgz'],
+      body: 'body of left-pad-1.3.0.tgz',
+      listed: `${unscopedTarball}\n`,
+    });
+  });
+}
