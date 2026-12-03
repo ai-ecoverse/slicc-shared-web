@@ -47,7 +47,7 @@ permissions:
   attestations: write
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -56,7 +56,7 @@ jobs:
     secrets: inherit
 ```
 
-The caller cancels superseded runs on pull requests only, so a push to `main` never cancels a release partway through. `ready_for_review` starts the review of a pull request that was a draft ([below](#which-pull-requests-get-a-review)); GitHub's default types (`opened`, `synchronize`, `reopened`) leave it out, so it is listed with them.
+The caller cancels superseded runs on pull requests only, so a push to `main` never cancels a release partway through. The group is the pull request's number, and the ref only for other events: once a pull request has merged, GitHub gives a `pull_request` run of it the base branch as `github.ref`, so a run that starts after the merge (for a push made just before it, say) would share `ci-refs/heads/main` with the push to `main` and cancel it, release included, or replace it while it waits. Renovate doesn't update this block, so each repo changes the group in its own `ci.yml`. `ready_for_review` starts the review of a pull request that was a draft ([below](#which-pull-requests-get-a-review)); GitHub's default types (`opened`, `synchronize`, `reopened`) leave it out, so it is listed with them.
 
 | Job | Pull request | Merge queue | `main` |
 |---|---|---|---|
