@@ -137,7 +137,7 @@ test('the integration verdict names what the model skipped', () => {
   );
 });
 
-test('the model job runs on pushes to main only, one at a time, and uploads the model only when it built one', () => {
+test('the model job runs on pushes to main and in the merge queue, one at a time, prunes only on main, and uploads the model only when it built one', () => {
   const body = job('model');
   assert.equal(evaluate(jobIf('model'), context('push', 'build')), true);
   assert.equal(evaluate(jobIf('model'), context('push', 'off')), false);
@@ -145,8 +145,19 @@ test('the model job runs on pushes to main only, one at a time, and uploads the 
     evaluate(jobIf('model'), context('push', 'build', { ref: 'refs/heads/other' })),
     false
   );
-  for (const event of ['pull_request', 'merge_group'])
-    assert.equal(evaluate(jobIf('model'), context(event, 'prune')), false);
+  assert.equal(evaluate(jobIf('model'), context('merge_group', 'prune')), true);
+  assert.equal(evaluate(jobIf('model'), context('merge_group', 'off')), false);
+  assert.equal(evaluate(jobIf('model'), context('pull_request', 'prune')), false);
+  const mode = steps('model').find((step) => step.id === 'build').env.MODE;
+  for (const [event, given, expected] of [
+    ['push', 'prune', 'prune'],
+    ['push', 'select', 'select'],
+    ['push', 'build', 'build'],
+    ['merge_group', 'prune', 'select'],
+    ['merge_group', 'select', 'select'],
+    ['merge_group', 'build', 'build'],
+  ])
+    assert.equal(evaluate(mode, context(event, given)), expected, `${event} ${given}`);
   assert.match(body, /\n {4}continue-on-error: true\n/);
   assert.match(
     body,
