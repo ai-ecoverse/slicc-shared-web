@@ -1073,6 +1073,7 @@ jobs:
           const reports = globSync('junit/**/*.xml').filter((report) => !report.endsWith('.retry.xml'));
           let tests = 0;
           let skipped = 0;
+          let modelled = 0;
           let failed = 0;
           for (const report of reports) {
             const xml = readFileSync(report, 'utf8');
@@ -1080,6 +1081,7 @@ jobs:
               if (/file="[^"]*\/slicc-shared-web\/unit\/none\.mjs"/.test(attrs)) continue;
               if (/<skipped\b/.test(body)) {
                 skipped += 1;
+                if (/<skipped\b[^>]*\bmessage="slicc-model: /.test(body)) modelled += 1;
                 continue;
               }
               tests += 1;
@@ -1124,7 +1126,9 @@ jobs:
               return {};
             }
           })();
-          const model = pick.skipped ? `, the test model skipped ${pick.skipped} of ${pick.tests} known tests (${pick.drop.length} files left out)` : '';
+          const left = pick.drop?.length ?? 0;
+          const model = pick.skipped ? `, the test model skipped ${modelled} tests and left out ${left} files (it picked ${pick.skipped} of ${pick.tests} known tests to skip)` : '';
+          if (pick.skipped && !modelled && !left) console.log(`::warning title=Test model::the shards skipped none of the ${pick.skipped} tests the model picked: update the @ai-ecoverse/slicc-shared-web devDependency to 3.2.0 or later, whose harness applies the pick`);
           console.log(why ? `integration: FAIL ${why} (${ran}${model})` : `integration: PASS ${ran}${flakes}${model}`);
           process.exit(why ? 1 : 0);
           EOF
