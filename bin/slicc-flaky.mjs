@@ -111,6 +111,7 @@ function settle(tests, leaf, root) {
   const test = tests.get(id) ?? { file, name, leaves: new Map(), error: '', failed: 0 };
   const path = leaf.path.join(' › ');
   if (test.leaves.get(path) !== 'fail') test.leaves.set(path, status);
+  if (leaf.picked) test.picked = (test.picked ?? 0) + 1;
   if (status === 'fail') {
     test.failed += 1;
     test.error ||= leaf.error.slice(0, ERROR);
@@ -165,7 +166,9 @@ export function parse(xml, root, tests = new Map()) {
 
 function inside(state, xml, { whole, close, tag, attrs, single, at }) {
   if (tag === 'skipped') {
-    if (!close) state.leaf.skipped = true;
+    if (close) return;
+    state.leaf.skipped = true;
+    if (attribute(attrs, 'message')?.startsWith('slicc-model: ')) state.leaf.picked = true;
     return;
   }
   if (!close) {
@@ -293,6 +296,10 @@ export function judge({ first, retry, rerun, ...rules }) {
 
 function describe(entry, reason) {
   if (entry.kind === 'failure') return reason ? `failed, not rerun: ${reason}` : 'failed twice';
+  if (entry.manual && entry.kind === 'picked') {
+    const tests = entry.picked === 1 ? 'test' : 'tests';
+    return `failed on attempt ${entry.from} with ${entry.picked} ${tests} of its file skipped by the test model, then passed on attempt ${entry.attempt}`;
+  }
   if (entry.manual) {
     const note =
       { strict: ' (a strict row)', changed: ' (the PR changes this test)' }[entry.kind] ?? '';
@@ -504,11 +511,15 @@ export async function retry(env = process.env) {
     const dir = join(env.RUNNER_TEMP, 'slicc-flaky', 'failed');
     mkdirSync(dir, { recursive: true });
     const { rows, rerun, ok, ...rest } = record;
+    const picked = new Map();
+    for (const test of tests.values())
+      if (test.picked) picked.set(test.file, (picked.get(test.file) ?? 0) + test.picked);
     const failed = failures.map(({ file, name, key: id, error }) => ({
       file,
       name,
       key: id,
       error,
+      ...(picked.has(file) ? { picked: picked.get(file) } : {}),
     }));
     writeFileSync(
       join(dir, `failed-${shard}-${record.attempt}.json`),
@@ -716,10 +727,10 @@ async function earlier(call, ctx, found, given) {
     for (const test of first.values()) {
       const before = failed.get(key(test));
       if (!before || statusOf(test) !== 'pass' || record.attempt <= before.from) continue;
-      const kind = category(test, given);
+      const kind = before.picked > 0 ? 'picked' : category(test, given);
       flips.push({
         ...before,
-        kind: kind === 'strict' || kind === 'changed' ? kind : 'manual',
+        kind: ['strict', 'changed', 'picked'].includes(kind) ? kind : 'manual',
         manual: true,
         attempt: record.attempt,
         shard: record.shard,
@@ -933,9 +944,11 @@ export async function report(env = process.env, dir = 'junit') {
       passing.delete(flip.key);
     }
     const flips = entries.filter((entry) => entry.kind !== 'failure');
-    const reportable = flips.filter((entry) => entry.kind !== 'changed');
+    const reportable = flips.filter((entry) => entry.kind !== 'changed' && entry.kind !== 'picked');
     for (const entry of flips)
       if (entry.kind === 'changed') notes.set(entry.key, 'not filed: the PR changes this test');
+      else if (entry.kind === 'picked')
+        notes.set(entry.key, 'not filed: it likely depends on a test the model skipped');
     const quiet = quietReason(ctx, found);
     if (!ctx.token) lines.push('flaky: no token, nothing filed');
     else if (quiet) {

@@ -18,7 +18,7 @@ after(() => {
 const input = (name) =>
   new RegExp(`\\n {6}${name}:\\n {8}type: (\\w+)\\n {8}default: (.+)\\n`).exec(text)?.slice(1);
 const context = (event, mode, extra = {}) => ({
-  github: { event_name: event, ref: 'refs/heads/main', ...extra },
+  github: { event_name: event, ref: 'refs/heads/main', run_attempt: '1', ...extra },
   inputs: { 'test-model': mode },
   steps: {},
   failed: false,
@@ -88,6 +88,39 @@ test('the shards apply the pick only on pull requests in select or prune mode, a
   );
 });
 
+test('on a re-run, failed jobs only included, the shards skip no test for the model, whatever harness the caller installed', () => {
+  const shard = steps('test');
+  const download = shard.find((step) => step.raw.includes('name: test-pick'));
+  const runs = shard.filter((step) => step.name === 'Integration tests');
+  for (const [event, mode, attempt, expected] of [
+    ['pull_request', 'select', '1', true],
+    ['pull_request', 'select', '2', false],
+    ['pull_request', 'prune', '3', false],
+    ['merge_group', 'select', '2', false],
+  ]) {
+    const at = context(event, mode, { run_attempt: attempt });
+    assert.equal(evaluate(download.if, at), expected, `${event} ${mode} ${attempt}`);
+    for (const step of runs) {
+      const [, when] = /^\$\{\{ (.+) && format\('.+', runner\.temp\) \|\| '' \}\}$/.exec(
+        step.env.SLICC_TEST_PICK
+      );
+      assert.equal(evaluate(`\${{ ${when} }}`, at), expected, `${event} ${mode} ${attempt}`);
+    }
+  }
+  const unset = runs[0].run.indexOf('[ -s "${SLICC_TEST_PICK:-}" ] || unset SLICC_TEST_PICK');
+  assert.ok(unset > 0 && unset < runs[0].run.indexOf('export SLICC_TEST_FILES'));
+  assert.equal(
+    steps('plan').find((step) => step.id === 'split').env.ATTEMPT,
+    '${{ github.run_attempt }}'
+  );
+  assert.match(
+    readme,
+    /A re-run \(a run attempt above 1, "Re-run failed jobs" included, [^.]*\) skips no test in the shards it runs/
+  );
+  assert.match(readme, /keeps its tests order-independent/);
+  assert.doesNotMatch(readme, /rerun of a commit draws the same tests/);
+});
+
 test('integration keeps the pick and the retry reports in the timings the model learns from', () => {
   const integration = steps('integration');
   const download = integration.find((step) => step.raw.includes('name: test-pick'));
@@ -102,7 +135,7 @@ test('integration keeps the pick and the retry reports in the timings the model 
   assert.ok(integration.indexOf(download) < integration.indexOf(upload));
 });
 
-function verdictRun(xml, pick) {
+function verdictRun(xml, pick, env = {}, status = 0) {
   const verdict = steps('integration').find((step) => step.run?.includes('integration: FAIL'));
   const dir = mkdtempSync(join(tmpdir(), 'slicc-verdict-'));
   dirs.push(dir);
@@ -122,9 +155,11 @@ function verdictRun(xml, pick) {
       REQUIRE: 'true',
       FILES: JSON.stringify(['a.test.mjs']),
       VERDICT: '',
+      ATTEMPT: '1',
+      ...env,
     },
   });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.status, status, result.stdout + result.stderr);
   return result.stdout;
 }
 
@@ -154,6 +189,33 @@ test('when the shards skipped none of what the model picked, the verdict warns t
     /the test model skipped 0 tests and left out 0 files \(it picked 12 of 40 known tests to skip\)\n/
   );
   assert.doesNotMatch(verdictRun(ran + own, {}), /test model|::warning/);
+});
+
+test('on a re-run the verdict does not blame the harness for shards that skipped nothing', () => {
+  const out = verdictRun(ran + own, { skipped: 12, tests: 40, drop: [] }, { ATTEMPT: '2' });
+  assert.doesNotMatch(out, /::warning/);
+  assert.match(
+    out,
+    /integration: PASS .*, the test model skipped 0 tests and left out 0 files \(it picked 12 of 40 known tests to skip\)\n/
+  );
+});
+
+const failing =
+  '<testcase name="d" file="/w/a.test.mjs"><failure type="testCodeFailure" message="ENOENT"/></testcase>';
+
+test('a file that fails with tests skipped by the model is named, with the count and what a re-run does', () => {
+  const pick = { skipped: 12, tests: 40, drop: [] };
+  const out = verdictRun(ran + modelled + modelled + failing, pick, {}, 1);
+  assert.match(
+    out,
+    /::warning title=Test model::a\.test\.mjs failed with 2 of its tests skipped by the test model: a re-run runs the whole file, and if it passes then, the file likely depends on a skipped test\n/
+  );
+  assert.match(out, /integration: FAIL 1 of 2 tests failed/);
+  assert.doesNotMatch(
+    verdictRun(ran + own + failing, pick, {}, 1),
+    /::warning title=Test model::a\.test/
+  );
+  assert.doesNotMatch(verdictRun(ran + modelled, pick), /::warning/);
 });
 
 test('the model job runs on pushes to main and in the merge queue, one at a time, prunes only on main, and uploads the model only when it built one', () => {

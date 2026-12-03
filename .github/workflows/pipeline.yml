@@ -289,11 +289,12 @@ jobs:
           MAX: ${{ inputs.max-shards }}
           GH_TOKEN: ${{ github.token }}
           PICK: ${{ runner.temp }}/pick/pick.json
+          ATTEMPT: ${{ github.run_attempt }}
         run: |
           node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
           import { globSync, readFileSync } from 'node:fs';
           import { inflateRawSync } from 'node:zlib';
-          const { GLOB, TOTAL, TARGET, MAX, GH_TOKEN, PICK, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
+          const { GLOB, TOTAL, TARGET, MAX, GH_TOKEN, PICK, ATTEMPT, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
           const RUNS = 10;
           const pick = (() => {
             try {
@@ -303,6 +304,7 @@ jobs:
             }
           })();
           const dropped = new Set(pick.drop ?? []);
+          const portion = Number(ATTEMPT) > 1 ? {} : (pick.share ?? {});
           const files = globSync(GLOB, { exclude: (file) => file.includes('node_modules') }).sort().filter((file) => !dropped.has(file));
           const get = async (path) => {
             const res = await fetch(`${api}/${path}`, { headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(60000) });
@@ -403,11 +405,11 @@ jobs:
           const swings = new Set([...samples].filter(([file, times]) => weights.get(file) > 2 * times.sort((a, b) => a - b)[(times.length - 1) >> 1]).map(([file]) => file));
           const known = [...weights.values()];
           const guess = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
-          const weight = (file) => (weights.get(file) ?? guess) * (pick.share?.[file] ?? 1);
+          const weight = (file) => (weights.get(file) ?? guess) * (portion[file] ?? 1);
           const medians = new Map([...samples].map(([file, times]) => [file, [...times].sort((a, b) => a - b)[(times.length - 1) >> 1]]));
           const usual = [...medians.values()];
           const middle = usual.length ? usual.reduce((a, b) => a + b, 0) / usual.length : 1;
-          const typical = (file) => (medians.get(file) ?? middle) * (pick.share?.[file] ?? 1);
+          const typical = (file) => (medians.get(file) ?? middle) * (portion[file] ?? 1);
           const target = Number(TARGET) * 60;
           let total = Number(TOTAL);
           if (target > 0 && weights.size === 0) console.error(`shard-target-minutes ${TARGET}: no timings yet, so ${total} shards from shards`);
@@ -734,7 +736,7 @@ jobs:
           pattern: ${{ inputs.artifacts }}
           path: ${{ runner.temp }}/artifacts
 
-      - if: (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request'
+      - if: (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && github.run_attempt == '1'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
@@ -772,7 +774,7 @@ jobs:
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
-          SLICC_TEST_PICK: ${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && format('{0}/pick/pick.json', runner.temp) || '' }}
+          SLICC_TEST_PICK: ${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && github.run_attempt == '1' && format('{0}/pick/pick.json', runner.temp) || '' }}
         run: |
           shard=node_modules/@ai-ecoverse/slicc-shared-web/harness/shard.cjs
           [ -f "$shard" ] || shard=harness/shard.cjs
@@ -823,7 +825,7 @@ jobs:
           STRICT: ${{ inputs.strict-tests }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
-          SLICC_TEST_PICK: ${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && format('{0}/pick/pick.json', runner.temp) || '' }}
+          SLICC_TEST_PICK: ${{ (inputs.test-model == 'select' || inputs.test-model == 'prune') && github.event_name == 'pull_request' && github.run_attempt == '1' && format('{0}/pick/pick.json', runner.temp) || '' }}
           SLICC_PIPELINE_SECRETS: ${{ inputs.test-secrets }}
           PIPELINE_TEST_SECRET_1: ${{ secrets.PIPELINE_TEST_SECRET_1 }}
           PIPELINE_TEST_SECRET_2: ${{ secrets.PIPELINE_TEST_SECRET_2 }}
@@ -1064,10 +1066,11 @@ jobs:
           REQUIRE: ${{ inputs.require-tests }}
           FILES: ${{ needs.plan.outputs.files }}
           VERDICT: ${{ inputs.flaky-retry > 0 && format('{0}/slicc-flaky/verdict.json', runner.temp) || '' }}
+          ATTEMPT: ${{ github.run_attempt }}
         run: |
           node --input-type=module <<'EOF'
           import { globSync, readFileSync } from 'node:fs';
-          const { LINT, RESULT, WINDOWS, REQUIRE, FILES, VERDICT } = process.env;
+          const { LINT, RESULT, WINDOWS, REQUIRE, FILES, VERDICT, ATTEMPT } = process.env;
           const files = REQUIRE === 'true' ? JSON.parse(FILES || '[]') : [];
           const shards = new Map(files.map((file) => [file, new Set()]));
           const reports = globSync('junit/**/*.xml').filter((report) => !report.endsWith('.retry.xml'));
@@ -1075,17 +1078,30 @@ jobs:
           let skipped = 0;
           let modelled = 0;
           let failed = 0;
+          const globbed = JSON.parse(FILES || '[]');
+          const fileOf = (attrs) => {
+            const path = /\bfile="([^"]*)"/.exec(attrs)?.[1] ?? '';
+            return globbed.find((file) => path === file || path.endsWith(`/${file}`)) ?? path;
+          };
+          const picked = new Map();
+          const broke = new Set();
           for (const report of reports) {
             const xml = readFileSync(report, 'utf8');
             for (const [, attrs, body = ''] of xml.matchAll(/<testcase\b((?:[^"'>]|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
               if (/file="[^"]*\/slicc-shared-web\/unit\/none\.mjs"/.test(attrs)) continue;
               if (/<skipped\b/.test(body)) {
                 skipped += 1;
-                if (/<skipped\b[^>]*\bmessage="slicc-model: /.test(body)) modelled += 1;
+                if (/<skipped\b[^>]*\bmessage="slicc-model: /.test(body)) {
+                  modelled += 1;
+                  picked.set(fileOf(attrs), (picked.get(fileOf(attrs)) ?? 0) + 1);
+                }
                 continue;
               }
               tests += 1;
-              if (/<(failure|error)\b/.test(body)) failed += 1;
+              if (/<(failure|error)\b/.test(body)) {
+                failed += 1;
+                broke.add(fileOf(attrs));
+              }
             }
           }
           const flaky = VERDICT ? JSON.parse(readFileSync(VERDICT, 'utf8')) : undefined;
@@ -1128,7 +1144,8 @@ jobs:
           })();
           const left = pick.drop?.length ?? 0;
           const model = pick.skipped ? `, the test model skipped ${modelled} tests and left out ${left} files (it picked ${pick.skipped} of ${pick.tests} known tests to skip)` : '';
-          if (pick.skipped && !modelled && !left) console.log(`::warning title=Test model::the shards skipped none of the ${pick.skipped} tests the model picked: update the @ai-ecoverse/slicc-shared-web devDependency to 3.2.0 or later, whose harness applies the pick`);
+          if (pick.skipped && !modelled && !left && Number(ATTEMPT || 1) === 1) console.log(`::warning title=Test model::the shards skipped none of the ${pick.skipped} tests the model picked: update the @ai-ecoverse/slicc-shared-web devDependency to 3.2.0 or later, whose harness applies the pick`);
+          if (why) for (const file of [...broke].filter((name) => picked.has(name)).sort()) console.log(`::warning title=Test model::${file} failed with ${picked.get(file)} of its tests skipped by the test model: a re-run runs the whole file, and if it passes then, the file likely depends on a skipped test`);
           console.log(why ? `integration: FAIL ${why} (${ran}${model})` : `integration: PASS ${ran}${flakes}${model}`);
           process.exit(why ? 1 : 0);
           EOF
