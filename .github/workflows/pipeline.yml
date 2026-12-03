@@ -2154,7 +2154,7 @@ jobs:
 
   model:
     needs: lint
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.test-model != 'off'
+    if: inputs.test-model != 'off' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     continue-on-error: true
@@ -2180,7 +2180,7 @@ jobs:
       - id: build
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.test-model }}
+          MODE: ${{ github.event_name != 'push' && inputs.test-model == 'prune' && 'select' || inputs.test-model }}
           GLOB: ${{ inputs.test-glob }}
           STRICT: ${{ inputs.strict-tests }}
           QUIET: ${{ inputs.flaky-quiet-branches }}
