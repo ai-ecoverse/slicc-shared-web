@@ -119,12 +119,58 @@ export function exitOf(code, signal) {
   return signal ? `browser exited with ${signal}` : `browser exited with code ${code}`;
 }
 
+export const STARTUP = { quiet: 60000, limit: 180000 };
+
+const seconds = (ms) => `${Math.round(ms / 100) / 10} s`;
+
+export function unstarted(why, stderr) {
+  const said = stderr.tail(KEPT).join('\n').trim();
+  return new Error(`${why}\n${said ? `it printed:\n${said}` : 'it printed nothing'}`);
+}
+
+function listening(child, stderr, exited, { quiet, limit }) {
+  const began = Date.now();
+  const line = 'no "DevTools listening on" line';
+  return new Promise((resolve, reject) => {
+    let silence = null;
+    let outer = null;
+    const settle = (fn, value) => {
+      clearTimeout(silence);
+      clearTimeout(outer);
+      fn(value);
+    };
+    const hush = () => {
+      const why = `browser printed ${line} in ${seconds(Date.now() - began)}, and nothing for ${seconds(quiet)}`;
+      settle(reject, unstarted(why, stderr));
+    };
+    outer = setTimeout(
+      () => settle(reject, unstarted(`browser printed ${line} in ${seconds(limit)}`, stderr)),
+      limit
+    );
+    silence = setTimeout(hush, quiet);
+    child.stderr.on('data', () => {
+      clearTimeout(silence);
+      silence = setTimeout(hush, quiet);
+      const match = stderr
+        .tail(KEPT)
+        .join('\n')
+        .match(/DevTools listening on (ws:\/\/\S+)/);
+      if (match) settle(resolve, match[1]);
+    });
+    child.once('error', (error) => settle(reject, error));
+    void exited.then((reason) =>
+      settle(reject, new Error(`${reason}\n${stderr.tail(KEPT).join('\n')}`))
+    );
+  });
+}
+
 export async function start(
   profile,
   args = commandLine(profile),
   executable = undefined,
   env = inherited,
-  nice = false
+  nice = false,
+  startup = STARTUP
 ) {
   const path = executable ?? (await executablePath({ env }));
   const child = spawn(path, args, {
@@ -141,16 +187,12 @@ export async function start(
       void Promise.race([drained, sleep(1000)]).then(() => resolve(reason));
     });
   });
-  const url = await new Promise((resolve, reject) => {
-    child.stderr.on('data', () => {
-      const match = stderr
-        .tail(KEPT)
-        .join('\n')
-        .match(/DevTools listening on (ws:\/\/\S+)/);
-      if (match) resolve(match[1]);
-    });
-    child.once('error', reject);
-    void exited.then((reason) => reject(new Error(`${reason}\n${stderr.tail(KEPT).join('\n')}`)));
+  const url = await listening(child, stderr, exited, startup).catch(async (error) => {
+    if (child.pid > 0) {
+      kill(child);
+      await bounded(exited, 'exit after SIGKILL', WAITS.kill);
+    }
+    throw error;
   });
   return { child, url, exited, stderr };
 }
@@ -162,9 +204,14 @@ export function died(child) {
 
 export const WAITS = { close: 10000, exit: 10000, kill: 5000 };
 
-export async function discard(error, closing, dirs) {
-  await Promise.all(closing);
-  await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
+export async function abandon(held, error) {
+  const { child, cdp, screen, untrack, server, dirs } = held;
+  if (cdp) await stop(cdp, child);
+  if (child) kill(child);
+  await screen?.close();
+  untrack?.();
+  const removing = dirs.map((dir) => rm(dir, { recursive: true, force: true }));
+  await Promise.allSettled([...removing, server?.close()]);
   throw error;
 }
 
@@ -338,6 +385,71 @@ export function unguarded(cdp) {
   };
 }
 
+async function boot(held, options) {
+  const { found, browser, builtin, coverage, exits, intercept, args, profile } = options;
+  const { realistic, headless, nice } = options;
+  const server = await serve(options);
+  held.server = server;
+  const fromExtension = extensionSource(found);
+  const files = { ...server, source: (href) => server.source(href) ?? fromExtension(href) };
+  const userData = await mkdtemp(join(tmpdir(), PREFIX));
+  held.dirs.push(userData);
+  const dumps = await crashpad();
+  held.dirs.push(dumps.dir);
+  const loaded = [...found.values()].map((root) => root.slice(0, -1));
+  const screen = await screenFor(!headless || realistic, dumps.env);
+  held.screen = screen;
+  const { child, exited, stderr } = await start(
+    userData,
+    commandLine(userData, loaded, args, realistic, builtin, headless),
+    browser,
+    screen.env,
+    nice
+  );
+  held.child = child;
+  const untrack = track(child, [userData, dumps.dir], [screen.child].filter(Boolean));
+  held.untrack = untrack;
+  const cdp = await connect(pipe(child.stdio[3], child.stdio[4]), {
+    exited,
+    tail: () => stderr.tail().map((line) => `stderr: ${line}`),
+  });
+  held.cdp = cdp;
+  const seen = { crashes: 0, visited: new Set() };
+  cdp.on(({ method, params }) => {
+    if (method === CRASHED || method === 'Target.targetCrashed') seen.crashes += 1;
+    if (method === 'Target.targetCreated' || method === 'Target.targetInfoChanged') {
+      seen.visited.add(params.targetInfo.url);
+    }
+  });
+  const record = recorder(cdp, files, {
+    coverage,
+    exits: await breakpoints(server, exits),
+    profiling: profile,
+  });
+  const remote = await cdn(cdp, intercept);
+  const attaching = autoAttach({ coverage, profiling: profile });
+  if (attaching.filter) cdp.on((event) => unpaused(cdp, event));
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+  await cdp.send('Target.setAutoAttach', attaching);
+  const own = builtin ? await installBuiltin(cdp) : null;
+  await install(cdp, found);
+  await exclusive(cdp, [...(own ? [own.id] : []), ...found.keys()]);
+  return {
+    server,
+    userData,
+    dumps,
+    screen,
+    child,
+    stderr,
+    untrack,
+    cdp,
+    seen,
+    record,
+    remote,
+    own,
+  };
+}
+
 export async function launch({
   roots,
   aliases,
@@ -361,62 +473,30 @@ export async function launch({
   const browser = executable === undefined ? await executablePath() : explicit(executable);
   pruning ??= prune();
   await pruning;
-  const server = await serve({ roots, aliases, isolated });
   const found = await unpacked(extensions);
-  const fromExtension = extensionSource(found);
-  const files = { ...server, source: (href) => server.source(href) ?? fromExtension(href) };
   const shared = persistent || extensions.length > 0;
-  const userData = await mkdtemp(join(tmpdir(), PREFIX));
-  const loaded = [...found.values()].map((root) => root.slice(0, -1));
-  const dumps = await crashpad();
-  const scrap = (error, close) =>
-    discard(error, [server.close(), close?.()], [userData, dumps.dir]);
-  const screen = await screenFor(!headless || realistic, dumps.env).catch((error) => scrap(error));
-  const { child, exited, stderr } = await start(
-    userData,
-    commandLine(userData, loaded, args, realistic, builtin, headless),
+  const held = { dirs: [] };
+  const booted = await boot(held, {
+    roots,
+    aliases,
+    isolated,
+    found,
     browser,
-    screen.env,
-    nice
-  ).catch((error) => scrap(error, screen.close));
-  const untrack = track(child, [userData, dumps.dir], [screen.child].filter(Boolean));
-  const cdp = await connect(pipe(child.stdio[3], child.stdio[4]), {
-    exited,
-    tail: () => stderr.tail().map((line) => `stderr: ${line}`),
-  });
-  let crashes = 0;
+    builtin,
+    coverage,
+    exits,
+    intercept,
+    args,
+    profile,
+    realistic,
+    headless,
+    nice,
+  }).catch((error) => abandon(held, error));
+  const { server, userData, dumps, screen, child, stderr, untrack, cdp, seen, record, remote } =
+    booted;
+  const { visited } = seen;
   let open = 0;
   let closed = false;
-  const visited = new Set();
-  cdp.on(({ method, params }) => {
-    if (method === CRASHED || method === 'Target.targetCrashed') crashes += 1;
-    if (method === 'Target.targetCreated' || method === 'Target.targetInfoChanged') {
-      visited.add(params.targetInfo.url);
-    }
-  });
-  const record = recorder(cdp, files, {
-    coverage,
-    exits: await breakpoints(server, exits),
-    profiling: profile,
-  });
-  const remote = await cdn(cdp, intercept);
-  const attaching = autoAttach({ coverage, profiling: profile });
-  if (attaching.filter) cdp.on((event) => unpaused(cdp, event));
-  await cdp.send('Target.setDiscoverTargets', { discover: true });
-  await cdp.send('Target.setAutoAttach', attaching);
-  const harnessExtension = await (async () => {
-    const own = builtin ? await installBuiltin(cdp) : null;
-    await install(cdp, found);
-    await exclusive(cdp, [...(own ? [own.id] : []), ...found.keys()]);
-    return own;
-  })().catch(async (error) => {
-    await stop(cdp, child);
-    await screen.close();
-    untrack();
-    await rm(userData, { recursive: true, force: true });
-    await Promise.all([dumps.remove(), server.close()]);
-    throw error;
-  });
 
   async function tabs() {
     const { targetInfos } = await cdp.send('Target.getTargets');
@@ -450,10 +530,10 @@ export async function launch({
     );
   }
 
-  async function finish(pages, browserContextId, dir, before, mark, seen) {
+  async function finish(pages, browserContextId, dir, before, mark, crashed) {
     const log = stderr.since(mark).map((line) => `${line}\n`);
     await writeFile(new URL('chrome-stderr.log', dir), log.join(''));
-    if (crashes > seen || died(child)) await dumps.keep(dir).catch(ignore);
+    if (seen.crashes > crashed || died(child)) await dumps.keep(dir).catch(ignore);
     open -= 1;
     if (closed && open === 0) await dumps.remove();
     await bounded(Promise.all(pages.map((opened) => opened.probed())), 'probes', 30000);
@@ -476,7 +556,7 @@ export async function launch({
     url: server.url,
     pid: child.pid,
     profile: userData,
-    extension: harnessExtension,
+    extension: booted.own,
     cdn: remote.state,
     requests: server.requests,
     overrides: server.overrides,
@@ -493,9 +573,9 @@ export async function launch({
       server.overridden.clear();
       const pages = [];
       const mark = stderr.total;
-      const seen = crashes;
+      const crashed = seen.crashes;
       open += 1;
-      t.after(() => finish(pages, browserContextId, dir, before, mark, seen));
+      t.after(() => finish(pages, browserContextId, dir, before, mark, crashed));
       const tab = async () => {
         const opened = page(cdp, await record.open(browserContextId), server, timeout, {
           stallAfter,
