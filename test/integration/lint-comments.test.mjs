@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -21,8 +21,6 @@ async function lint(files) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), body);
   }
-  const cache = join(repo, 'node_modules', '.cache');
-  if (existsSync(cache)) cpSync(cache, join(dir, 'node_modules', '.cache'), { recursive: true });
   spawnSync('git', ['init', '-q'], { cwd: dir });
   spawnSync('git', ['add', '-A', '--', ':/'], { cwd: dir });
   return spawnSync('sh', [bin], { cwd: dir, encoding: 'utf8' });
