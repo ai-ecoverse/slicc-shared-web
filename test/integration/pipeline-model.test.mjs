@@ -102,21 +102,15 @@ test('integration keeps the pick and the retry reports in the timings the model 
   assert.ok(integration.indexOf(download) < integration.indexOf(upload));
 });
 
-test('the integration verdict names what the model skipped', () => {
+function verdictRun(xml, pick) {
   const verdict = steps('integration').find((step) => step.run?.includes('integration: FAIL'));
   const dir = mkdtempSync(join(tmpdir(), 'slicc-verdict-'));
   dirs.push(dir);
   mkdirSync(join(dir, 'junit/junit-0'), { recursive: true });
   mkdirSync(join(dir, 'junit/pick'), { recursive: true });
-  writeFileSync(
-    join(dir, 'junit/junit-0/0.xml'),
-    '<testsuites><testcase name="a" file="/w/a.test.mjs"/><testcase name="b" file="/w/a.test.mjs"><skipped/></testcase></testsuites>'
-  );
+  writeFileSync(join(dir, 'junit/junit-0/0.xml'), `<testsuites>${xml}</testsuites>`);
   writeFileSync(join(dir, 'junit/junit-0/0-1.files'), 'a.test.mjs\n');
-  writeFileSync(
-    join(dir, 'junit/pick/pick.json'),
-    JSON.stringify({ skipped: 12, tests: 40, drop: ['x', 'y'] })
-  );
+  writeFileSync(join(dir, 'junit/pick/pick.json'), JSON.stringify(pick));
   const result = spawnSync('bash', ['-c', verdict.run], {
     cwd: dir,
     encoding: 'utf8',
@@ -131,10 +125,35 @@ test('the integration verdict names what the model skipped', () => {
     },
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
+  return result.stdout;
+}
+
+const ran = '<testcase name="a" file="/w/a.test.mjs"/>';
+const own =
+  '<testcase name="b" file="/w/a.test.mjs"><skipped type="skipped" message="no suite"/></testcase>';
+const modelled =
+  '<testcase name="c" file="/w/a.test.mjs"><skipped type="skipped" message="slicc-model: no real failure in 30 days and not sampled for abc"/></testcase>';
+
+test('the integration verdict counts the tests the shards really skipped for the model, next to what it picked', () => {
+  const out = verdictRun(ran + own + modelled, { skipped: 12, tests: 40, drop: ['x', 'y'] });
   assert.match(
-    result.stdout,
-    /integration: PASS 1 tests \(1 skipped\) in 1 JUnit reports, 1 of 1 test-glob files on exactly one shard, the test model skipped 12 of 40 known tests \(2 files left out\)\n/
+    out,
+    /integration: PASS 1 tests \(2 skipped\) in 1 JUnit reports, 1 of 1 test-glob files on exactly one shard, the test model skipped 1 tests and left out 2 files \(it picked 12 of 40 known tests to skip\)\n/
   );
+  assert.doesNotMatch(out, /::warning/);
+});
+
+test('when the shards skipped none of what the model picked, the verdict warns that the harness is too old', () => {
+  const out = verdictRun(ran + own, { skipped: 12, tests: 40, drop: [] });
+  assert.match(
+    out,
+    /::warning title=Test model::the shards skipped none of the 12 tests the model picked: update the @ai-ecoverse\/slicc-shared-web devDependency to 3\.2\.0 or later, whose harness applies the pick\n/
+  );
+  assert.match(
+    out,
+    /the test model skipped 0 tests and left out 0 files \(it picked 12 of 40 known tests to skip\)\n/
+  );
+  assert.doesNotMatch(verdictRun(ran + own, {}), /test model|::warning/);
 });
 
 test('the model job runs on pushes to main and in the merge queue, one at a time, prunes only on main, and uploads the model only when it built one', () => {
