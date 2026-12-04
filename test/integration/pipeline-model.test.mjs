@@ -30,7 +30,14 @@ test('the test model inputs default to building the model only, a 10% sample, a 
   assert.deepEqual(input('test-model-sample'), ['number', '0.1']);
   assert.deepEqual(input('test-model-window'), ['number', '30']);
   assert.deepEqual(input('test-model-value'), ['number', '7200']);
-  for (const name of ['test-model', 'test-model-sample', 'test-model-window', 'test-model-value'])
+  assert.deepEqual(input('test-model-always'), ['string', "''"]);
+  for (const name of [
+    'test-model',
+    'test-model-sample',
+    'test-model-window',
+    'test-model-value',
+    'test-model-always',
+  ])
     assert.match(readme, new RegExp(`\\| \`${name}\` \\|`), name);
 });
 
@@ -55,6 +62,12 @@ test('plan picks the tests before it splits them, on pull requests and in the me
   assert.equal(pick.run, 'node "$RUNNER_TEMP/slicc-model.mjs" select');
   assert.equal(pick.env.SHA, '${{ github.event.pull_request.head.sha || github.sha }}');
   assert.equal(pick.env.OUT, '${{ runner.temp }}/pick');
+  assert.equal(pick.env.ALWAYS, '${{ inputs.test-model-always }}');
+  assert.equal(
+    pick.env.STRICT,
+    undefined,
+    'strict-tests no longer keeps a test from being skipped'
+  );
   assert.equal(upload.if, "steps.pick.outcome == 'success'");
   assert.equal(upload.with.path, '${{ runner.temp }}/pick/pick.json');
   assert.equal(plan[at('id: split')].env.PICK, '${{ runner.temp }}/pick/pick.json');
@@ -253,6 +266,7 @@ test('the model job runs on pushes to main and in the merge queue, one at a time
   assert.equal(build.run, 'node "$RUNNER_TEMP/slicc-model.mjs" build');
   assert.equal(build.env.QUIET, '${{ inputs.flaky-quiet-branches }}');
   assert.equal(build.env.STRICT, '${{ inputs.strict-tests }}');
+  assert.equal(build.env.ALWAYS, '${{ inputs.test-model-always }}');
   assert.equal(build.env.TIMEOUT, '${{ inputs.timeout-minutes }}');
   const upload = model.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(upload.if, "steps.build.outputs.upload == 'true'");
