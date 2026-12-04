@@ -169,6 +169,8 @@ A repo whose own GitHub App pushes onto Renovate's branches (a refresh commit, s
 
 The commands in `lint`, `test`, `deploy`, `review-browser` and `after-release` run with `bash -eo pipefail -c`, so a multi-line command stops at its first failing line, a failure inside a pipe included.
 
+**Go modules.** Every job runs with `GOPROXY` set to `https://proxy.golang.org|direct`, so when the module proxy fails a download partway (`stream error: … INTERNAL_ERROR; received from peer`), `go` fetches that module from its origin instead of ending the shard in `setup failed`; Go's default, `https://proxy.golang.org,direct`, falls back only after a 404 or 410. What it fetches is still checked against `go.sum` and the checksum database. A repo or org variable `GOPROXY` replaces the value in every job, and a command that sets `GOPROXY` itself keeps its own; a `GOPROXY` in the runner's own environment is replaced, so a repo on such a runner sets the variable. A repo without Go is unaffected.
+
 | Input | Default | |
 |---|---|---|
 | `node-version` | `24` | every job but `release` |
