@@ -312,8 +312,8 @@ export function predictor(model) {
   };
 }
 
-function reasonFor(entry, { sha, changed, strict, horizon, sample }) {
-  if (matches(entry.file, strict)) return 'strict';
+function reasonFor(entry, { sha, changed, always, horizon, sample }) {
+  if (matches(entry.file, always)) return 'always';
   if (changed.has(entry.file)) return 'changed';
   if (at(entry.first) > horizon) return 'new';
   if (entry.fail && at(entry.fail) > horizon) return 'failed';
@@ -339,7 +339,7 @@ export function choose(model, options) {
   const rules = {
     sha: options.sha,
     changed: new Set(options.changed ?? []),
-    strict: options.strict ?? [],
+    always: options.always ?? [],
     horizon: at(model.built) - window * DAY,
     sample: options.sample ?? 0,
   };
@@ -367,7 +367,7 @@ export function choose(model, options) {
 }
 
 export function plan(model, options) {
-  const { files = [], strict = [], window = 30, value = 7200 } = options;
+  const { files = [], strict = [], always = [], window = 30, value = 7200 } = options;
   const horizon = at(model.built) - window * DAY;
   const chance = predictor(model);
   const quiet = (test) => at(test.first) <= horizon && !(test.fail && at(test.fail) > horizon);
@@ -376,7 +376,7 @@ export function plan(model, options) {
   const partial = [];
   for (const file of files) {
     const tests = grouped.get(file);
-    if (!tests || matches(file, strict)) continue;
+    if (!tests || matches(file, strict) || matches(file, always)) continue;
     const cost = tests.reduce((sum, test) => sum + test.secs, overhead(model, file, tests));
     const runs = Math.min(...tests.map((test) => test.n));
     const row = { file, tests: tests.length, runs, cost, chance: Math.max(...tests.map(chance)) };
@@ -532,6 +532,7 @@ export function context(env) {
     sample: Number(env.SAMPLE ?? 0.1),
     value: Number(env.VALUE || 7200),
     strict: globs(env.STRICT),
+    always: globs(env.ALWAYS),
     quiet: globs(env.QUIET),
     glob: env.GLOB || 'test/integration/**/*.test.mjs',
     out: env.OUT || 'model',
@@ -814,7 +815,7 @@ export async function select(env = process.env) {
         choose(model, {
           sha: env.SHA,
           changed: pick.changed,
-          strict: ctx.strict,
+          always: ctx.always,
           sample: ctx.sample,
           window: ctx.window,
           files: testFiles(ctx.glob),
@@ -873,6 +874,7 @@ export async function prune(model, ctx, call, env = process.env) {
   const found = plan(model, {
     files: testFiles(ctx.glob),
     strict: ctx.strict,
+    always: ctx.always,
     window: ctx.window,
     value: ctx.value,
   });

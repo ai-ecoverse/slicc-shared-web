@@ -707,13 +707,13 @@ function model(entries, extra = {}) {
   };
 }
 
-test('choose skips a test only when it is old enough, had no real failure in the window, is not strict, not changed, and not drawn for this commit', () => {
+test('choose skips a test only when it is old enough, had no real failure in the window, is not listed to always run, not changed, and not drawn for this commit', () => {
   const m = model([
     entry(T('a'), 'quiet'),
     entry(T('a'), 'failed', { fail: day('11-20') }),
     entry(T('a'), 'young', { first: day('11-15') }),
     entry(T('a'), 'stale failure', { fail: day('10-20') }),
-    entry(T('guard-x'), 'strict'),
+    entry(T('guard-x'), 'always'),
     entry(T('b'), 'changed'),
     entry(T('c'), 'only quiet', { secs: 10 }),
     entry('test/lib/cases.mjs', 'helper'),
@@ -721,7 +721,7 @@ test('choose skips a test only when it is old enough, had no real failure in the
   const options = {
     sha: 'abc',
     changed: [T('b')],
-    strict: ['**/*guard*.test.*'],
+    always: ['**/*guard*.test.*'],
     sample: 0,
     window: 30,
     files: [T('a'), T('b'), T('c'), T('guard-x'), T('d')],
@@ -801,6 +801,11 @@ test('plan removes a file only when every test is quiet and its runs times its c
     window: 30,
     value: 7200,
   });
+  assert.deepEqual(
+    plan(m, { files, always: ['**/*heavy*.test.*'], window: 30, value: 7200 }).remove,
+    [],
+    'a file listed to always run is never removed either'
+  );
   assert.deepEqual(
     remove.map((row) => [row.file, row.tests, row.runs, row.cost]),
     [[T('heavy'), 2, 200, 180]]
@@ -1070,6 +1075,7 @@ test('without settings the model reads GitHub, builds only, and uses the documen
     sample: 0.1,
     value: 7200,
     strict: [],
+    always: [],
     quiet: [],
     glob: 'test/integration/**/*.test.mjs',
     out: 'model',
@@ -1147,4 +1153,20 @@ test('a sampled test counts as many runs only in a report the pick skipped tests
     locate
   );
   assert.deepEqual([...own.sampled], [], 'a skip of its own is not the pick');
+});
+
+test('a strict test is skipped like any other unless it is listed to always run', () => {
+  const m = model([
+    entry(T('guard-x'), 'quiet guard'),
+    entry(T('a'), 'quiet'),
+    entry(T('a'), 'hot', { fail: day('11-28') }),
+  ]);
+  const base = { sha: 'abc', sample: 0, window: 30, files: [T('guard-x'), T('a')] };
+  assert.deepEqual(choose(m, base).skip, {
+    [T('guard-x')]: ['quiet guard'],
+    [T('a')]: ['quiet'],
+  });
+  assert.deepEqual(choose(m, { ...base, always: ['**/*guard*.test.*'] }).skip, {
+    [T('a')]: ['quiet'],
+  });
 });

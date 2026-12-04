@@ -122,6 +122,9 @@ on:
       test-model-value:
         type: number
         default: 7200
+      test-model-always:
+        type: string
+        default: ''
     secrets:
       AWS_BEARER_TOKEN_BEDROCK:
         required: false
@@ -262,7 +265,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.test-model }}
           GLOB: ${{ inputs.test-glob }}
-          STRICT: ${{ inputs.strict-tests }}
+          ALWAYS: ${{ inputs.test-model-always }}
           SAMPLE: ${{ inputs.test-model-sample }}
           WINDOW: ${{ inputs.test-model-window }}
           EVENT: ${{ github.event_name }}
@@ -2205,6 +2208,7 @@ jobs:
           MODE: ${{ github.event_name != 'push' && inputs.test-model == 'prune' && 'select' || inputs.test-model }}
           GLOB: ${{ inputs.test-glob }}
           STRICT: ${{ inputs.strict-tests }}
+          ALWAYS: ${{ inputs.test-model-always }}
           QUIET: ${{ inputs.flaky-quiet-branches }}
           WINDOW: ${{ inputs.test-model-window }}
           VALUE: ${{ inputs.test-model-value }}
