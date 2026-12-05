@@ -187,6 +187,9 @@ export async function start(
       void Promise.race([drained, sleep(1000)]).then(() => resolve(reason));
     });
   });
+  const exit = new Promise((resolve) => {
+    child.once('exit', (code, signal) => resolve(Object.freeze({ pid: child.pid, code, signal })));
+  });
   const url = await listening(child, stderr, exited, startup).catch(async (error) => {
     if (child.pid > 0) {
       kill(child);
@@ -194,7 +197,7 @@ export async function start(
     }
     throw error;
   });
-  return { child, url, exited, stderr };
+  return { child, url, exited, stderr, exit };
 }
 
 export function died(child) {
@@ -213,6 +216,13 @@ export async function abandon(held, error) {
   const removing = dirs.map((dir) => rm(dir, { recursive: true, force: true }));
   await Promise.allSettled([...removing, server?.close()]);
   throw error;
+}
+
+export async function leftover(dirs, screen) {
+  const present = await Promise.all(dirs.map((dir) => lstat(dir).then(() => dir, ignore)));
+  const xvfb = screen.child;
+  const up = xvfb && xvfb.exitCode === null && xvfb.signalCode === null;
+  return { dirs: Object.freeze(present.filter(Boolean)), display: up ? screen.env.DISPLAY : null };
 }
 
 export async function stop(cdp, child, waits = WAITS) {
@@ -399,7 +409,7 @@ async function boot(held, options) {
   const loaded = [...found.values()].map((root) => root.slice(0, -1));
   const screen = await screenFor(!headless || realistic, dumps.env);
   held.screen = screen;
-  const { child, exited, stderr } = await start(
+  const { child, exited, stderr, exit } = await start(
     userData,
     commandLine(userData, loaded, args, realistic, builtin, headless),
     browser,
@@ -440,6 +450,7 @@ async function boot(held, options) {
     dumps,
     screen,
     child,
+    exit,
     stderr,
     untrack,
     cdp,
@@ -497,6 +508,24 @@ export async function launch({
   const { visited } = seen;
   let open = 0;
   let closed = false;
+  let ended = null;
+  let closing = null;
+  void booted.exit.then((value) => {
+    ended = value;
+  });
+
+  async function shut() {
+    await stop(cdp, child);
+    await screen.close();
+    await rm(userData, { recursive: true, force: true });
+    untrack();
+    closed = true;
+    if (open === 0) await dumps.remove();
+    await server.close();
+    const left = await leftover([userData, dumps.dir], screen);
+    const { code = null, signal = null } = ended ?? {};
+    return Object.freeze({ pid: child.pid, exited: ended !== null, code, signal, ...left });
+  }
 
   async function tabs() {
     const { targetInfos } = await cdp.send('Target.getTargets');
@@ -555,6 +584,7 @@ export async function launch({
     cdp: unguarded(cdp),
     url: server.url,
     pid: child.pid,
+    exited: booted.exit,
     profile: userData,
     extension: booted.own,
     cdn: remote.state,
@@ -589,14 +619,9 @@ export async function launch({
       };
       return tab();
     },
-    async close() {
-      await stop(cdp, child);
-      await screen.close();
-      await rm(userData, { recursive: true, force: true });
-      untrack();
-      closed = true;
-      if (open === 0) await dumps.remove();
-      await server.close();
+    close() {
+      closing ??= shut();
+      return closing;
     },
   };
 }
