@@ -84,8 +84,15 @@ test('the raw pipe sees every target and session and answers browser-level calls
 
 test('plugs into the guard runner as its unguarded observer', async () => {
   const vector = { ...set.vectors.find(({ id }) => id === 'C6.getCookies'), targets: ['seven'] };
+  const guard = {
+    send: (...call) => chrome.cdp.send(...call),
+    waitEvent: (...wait) => chrome.cdp.waitEvent(...wait),
+    get events() {
+      return chrome.cdp.events;
+    },
+  };
   const options = {
-    client: chrome.cdp,
+    client: guard,
     targets,
     fixture,
     capabilities: { autoAttach: true, browserSession: true, browserContexts: true },
@@ -101,4 +108,8 @@ test('plugs into the guard runner as its unguarded observer', async () => {
   assert.equal(observed.control, 'pass');
   assert.equal(observed.guarded, 'fail');
   assert.equal(observed.observations.guarded.leaked, true);
+  for (const leg of ['control', 'guarded']) {
+    const { seed } = observed.evidence[leg].contextLifecycle.roles;
+    assert.deepEqual([seed.verified, seed.disposed, seed.unverified], [1, 1, 0]);
+  }
 });
