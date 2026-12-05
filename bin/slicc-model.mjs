@@ -32,7 +32,8 @@ const MARGIN = 180000;
 const BUILD = { tries: 5, backoff: 2000, timeout: 60000 };
 const SELECT = { tries: 2, backoff: 1000, timeout: 15000, span: 10000 };
 const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
-const TESTCASE = /<testcase\b((?:[^"'>]|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
+const NESTING =
+  /<testsuite\b((?:[^"'>]|"[^"]*"|'[^']*')*?)(\/?)>|<\/testsuite>|<testcase\b((?:[^"'>]|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
 const BOT = ['github-actions[bot]', '41898282+github-actions[bot]@users.noreply.github.com'];
 
 export const keyOf = (file, name) => `${file}\u0000${name}`;
@@ -82,14 +83,23 @@ function attribute(attrs, name) {
 
 export function testcases(xml) {
   const found = [];
-  for (const [, attrs, body = ''] of xml.matchAll(TESTCASE)) {
+  const suites = [];
+  for (const [whole, suite, closed, attrs, body = ''] of xml.matchAll(NESTING)) {
+    if (suite !== undefined) {
+      if (!closed) suites.push(attribute(suite, 'name'));
+      continue;
+    }
+    if (attrs === undefined) {
+      if (whole.startsWith('</')) suites.pop();
+      continue;
+    }
     let status = 'pass';
     if (/<skipped\b/.test(body)) status = 'skip';
     else if (/<(failure|error)\b/.test(body)) status = 'fail';
     found.push({
       name: attribute(attrs, 'name'),
       file: attribute(attrs, 'file'),
-      parent: attribute(attrs, 'classname'),
+      parent: suites.at(-1) ?? '',
       secs: Number(attribute(attrs, 'time')) || 0,
       status,
     });
@@ -144,8 +154,7 @@ function reports(text, target, locate, whole, parents) {
   const picked = PICKED.test(text);
   for (const testcase of testcases(text)) {
     const file = locate(testcase.file);
-    if (file && testcase.parent && testcase.parent !== 'test')
-      parents?.add(keyOf(file, testcase.parent));
+    if (file && testcase.parent) parents?.add(keyOf(file, testcase.parent));
     if (!file || testcase.status === 'skip') continue;
     record(target, file, testcase);
     if (!picked) whole?.add(keyOf(file, testcase.name));

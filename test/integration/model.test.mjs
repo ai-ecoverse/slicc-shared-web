@@ -1189,3 +1189,19 @@ test('a test the model knew as a leaf leaves the model once a run shows it with 
     !(choose(m, { sha: 'x', sample: 0, files: [T('a')] }).skip[T('a')] ?? []).includes('grows')
   );
 });
+
+test('a nested subtest the model knew as a leaf also leaves it once a run shows it with subtests, whatever dots its names hold', () => {
+  const m = model([entry(T('a'), 'mid.v2'), entry(T('a'), 'top'), entry(T('a'), 'flat')]);
+  const xml = `<testsuites><testsuite name="top"><testsuite name="mid.v2"><testcase name="leaf" classname="top.mid.v2" time="1" file="/w/${T('a')}"/></testsuite><testcase name="flat" classname="top" time="1" file="/w/${T('a')}"/></testsuite><testsuite name="empty"/></testsuites>`;
+  const run = readRun(
+    [['0.xml', xml]],
+    { branch: 'gh-readonly-queue/main/pr-1', created: day('11-30') },
+    (path) => path.slice(3)
+  );
+  assert.deepEqual([...run.parents].sort(), [`${T('a')}\u0000mid.v2`, `${T('a')}\u0000top`]);
+  absorb(m, run, new Set());
+  assert.equal(m.tests[`${T('a')}\u0000mid.v2`], undefined);
+  assert.equal(m.tests[`${T('a')}\u0000top`], undefined);
+  assert.ok(m.tests[`${T('a')}\u0000flat`]);
+  assert.ok(m.tests[`${T('a')}\u0000leaf`]);
+});
