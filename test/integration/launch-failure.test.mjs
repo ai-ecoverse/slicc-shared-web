@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { platform } from 'node:process';
 import { after, test } from 'node:test';
 import { bounded, sleep, TIMED_OUT } from '../../harness/util.mjs';
@@ -25,21 +25,30 @@ fs.writeFileSync(
 setTimeout(() => process.exit(3), 120000);
 const mode = process.env.FAKE_CHROME_MODE;
 if (mode === 'chatty') setInterval(() => process.stderr.write('still starting\\n'), 100);
-if (mode === 'cdp') {
+if (mode === 'cdp' || mode === 'stubborn') {
   process.stderr.write('DevTools listening on ws://127.0.0.1:9/devtools/browser/fake\\n');
-  const out = fs.createWriteStream(null, { fd: 4 });
+  const profile = process.argv.find((arg) => arg.startsWith('--user-data-dir=')).slice(16);
   let partial = '';
   fs.createReadStream(null, { fd: 3, encoding: 'utf8' }).on('data', (chunk) => {
     const parts = (partial + chunk).split('\\0');
     partial = parts.pop();
     for (const part of parts) {
       const { id, method } = JSON.parse(part);
-      const failing = method === 'Target.setDiscoverTargets';
+      const failing = mode === 'cdp' && method === 'Target.setDiscoverTargets';
+      const result = method === 'Target.getTargets' ? { targetInfos: [] } : {};
       const answer = failing
         ? { id, error: { code: -32000, message: 'injected failure' } }
-        : { id, result: {} };
-      out.write(JSON.stringify(answer) + '\\0');
-      if (method === 'Browser.close') setTimeout(() => process.exit(0), 50);
+        : { id, result };
+      fs.writeSync(4, JSON.stringify(answer) + '\\0');
+      if (method !== 'Browser.close') continue;
+      if (mode === 'cdp') setTimeout(() => process.exit(0), 50);
+      else setImmediate(() => {
+        for (;;) {
+          try {
+            fs.mkdirSync(profile);
+          } catch {}
+        }
+      });
     }
   });
 }
@@ -87,7 +96,31 @@ async function settled(report, marker, ms = 10000) {
   return running(report, marker);
 }
 
-function scenario(options, startup) {
+const launched = `console.log(JSON.stringify({ launched: true }));
+  await chrome.close();`;
+
+const outlived = `const { ChildProcess } = await import('node:child_process');
+  Object.assign((await import(${JSON.stringify(chromeModule)})).WAITS, { exit: 500, kill: 500 });
+  const { pid } = chrome;
+  const signal = process.kill.bind(process);
+  const kill = ChildProcess.prototype.kill;
+  process.kill = (target, sent) => (Math.abs(target) === pid ? true : signal(target, sent));
+  ChildProcess.prototype.kill = function (sent) {
+    return this.pid === pid ? true : kill.call(this, sent);
+  };
+  let seen = 0;
+  void chrome.exited.then(() => {
+    seen += 1;
+  });
+  const closed = await chrome.close();
+  const again = await chrome.close();
+  signal(-pid, 'SIGKILL');
+  const exit = await chrome.exited;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const profile = chrome.profile;
+  console.log(JSON.stringify({ closed, same: closed === again, exit, seen, pid, profile }));`;
+
+function scenario(options, startup, body = launched) {
   const tuned = startup
     ? `const chrome = await import(${JSON.stringify(chromeModule)});
       Object.assign(chrome.STARTUP, ${JSON.stringify(startup)});`
@@ -97,14 +130,13 @@ function scenario(options, startup) {
     const options = ${JSON.stringify(options)};
     await launch({ roots: [['/', 'test/integration/page/']], coverage: [], ...options }).then(
       async (chrome) => {
-        console.log(JSON.stringify({ launched: true }));
-        await chrome.close();
+        ${body}
       },
       (error) => console.log(JSON.stringify({ error: error.message }))
     );`;
 }
 
-async function fail(mode, options = {}, startup = undefined) {
+async function fail(mode, options = {}, startup = undefined, body = undefined) {
   const dir = await mkdtemp(join(base, `${mode}-`));
   const temp = join(dir, 'tmp');
   await mkdir(temp);
@@ -120,7 +152,7 @@ async function fail(mode, options = {}, startup = undefined) {
   delete env.NODE_TEST_CONTEXT;
   const child = spawn(
     process.execPath,
-    ['--input-type=module', '-e', scenario({ executable, ...options }, startup)],
+    ['--input-type=module', '-e', scenario({ executable, ...options }, startup, body)],
     { env, stdio: ['ignore', 'pipe', 'pipe'] }
   );
   let stdout = '';
@@ -188,4 +220,27 @@ test('a launch with an unreadable extension leaves no server running', {
   const outcome = await fail('cdp', { extensions: [missing] });
   assert.match(outcome.result.error ?? '', /manifest\.json/);
   clean(outcome);
+});
+
+test('close() of a browser that outlives its bounded waits reports the exit unconfirmed', {
+  timeout: 90000,
+}, async () => {
+  const outcome = await fail('stubborn', { extension: false }, undefined, outlived);
+  const { closed, same, exit, seen, pid, profile } = outcome.result;
+  assert.ok(pid > 0, outcome.stderr);
+  assert.deepEqual(closed, {
+    pid,
+    exited: false,
+    code: null,
+    signal: null,
+    dirs: [profile],
+    display: null,
+  });
+  assert.equal(same, true, 'a second close() gives the same result');
+  assert.deepEqual(exit, { pid, code: null, signal: 'SIGKILL' });
+  assert.equal(seen, 1);
+  assert.match(outcome.stderr, new RegExp(`chrome: pid ${pid} still runs after SIGKILL`));
+  assert.equal(outcome.hung, false, outcome.stderr);
+  assert.deepEqual(outcome.left, [], 'processes the launch started still run');
+  assert.deepEqual(outcome.files, [basename(profile)], 'the profile the browser made again');
 });
