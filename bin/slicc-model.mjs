@@ -89,6 +89,7 @@ export function testcases(xml) {
     found.push({
       name: attribute(attrs, 'name'),
       file: attribute(attrs, 'file'),
+      parent: attribute(attrs, 'classname'),
       secs: Number(attribute(attrs, 'time')) || 0,
       status,
     });
@@ -139,10 +140,12 @@ function sampledKeys(pick) {
 
 const PICKED = /<skipped\b[^>]*\bmessage="slicc-model: /;
 
-function reports(text, target, locate, whole) {
+function reports(text, target, locate, whole, parents) {
   const picked = PICKED.test(text);
   for (const testcase of testcases(text)) {
     const file = locate(testcase.file);
+    if (file && testcase.parent && testcase.parent !== 'test')
+      parents?.add(keyOf(file, testcase.parent));
     if (!file || testcase.status === 'skip') continue;
     record(target, file, testcase);
     if (!picked) whole?.add(keyOf(file, testcase.name));
@@ -162,12 +165,13 @@ export function readRun(entries, meta, locate) {
   const retry = new Map();
   const walls = new Map();
   const whole = new Set();
+  const parents = new Set();
   let pick;
   for (const [name, text] of entries) {
     if (name.endsWith('pick.json')) pick = parsePick(text);
     else if (name.endsWith('.times')) times(text, locate, walls);
-    else if (name.endsWith('.retry.xml')) reports(text, retry, locate);
-    else if (name.endsWith('.xml')) reports(text, first, locate, whole);
+    else if (name.endsWith('.retry.xml')) reports(text, retry, locate, undefined, parents);
+    else if (name.endsWith('.xml')) reports(text, first, locate, whole, parents);
   }
   const queued = (meta.branch ?? '').startsWith('gh-readonly-queue/');
   return {
@@ -179,6 +183,7 @@ export function readRun(entries, meta, locate) {
     first,
     retry,
     walls,
+    parents,
   };
 }
 
@@ -254,6 +259,7 @@ function absorbTest(model, key, test, run, real) {
 
 export function absorb(model, run, real) {
   for (const [key, test] of run.first) absorbTest(model, key, test, run, real);
+  for (const key of run.parents ?? []) delete model.tests[key];
   for (const [file, wall] of run.walls) {
     const entry = (model.files[file] ??= { wall, seen: run.created });
     entry.wall = 0.7 * entry.wall + 0.3 * wall;
