@@ -424,9 +424,10 @@ async function boot(held, options) {
     tail: () => stderr.tail().map((line) => `stderr: ${line}`),
   });
   held.cdp = cdp;
-  const seen = { crashes: 0, visited: new Set() };
+  const seen = { crashes: 0, stops: 0, visited: new Set() };
   cdp.on(({ method, params }) => {
-    if (method === CRASHED || method === 'Target.targetCrashed') seen.crashes += 1;
+    if (method === 'Target.targetCrashed') seen.crashes += 1;
+    if (method === CRASHED) seen.stops += 1;
     if (method === 'Target.targetCreated' || method === 'Target.targetInfoChanged') {
       seen.visited.add(params.targetInfo.url);
     }
@@ -559,10 +560,11 @@ export async function launch({
     );
   }
 
-  async function finish(pages, browserContextId, dir, before, mark, crashed) {
+  async function finish(pages, browserContextId, dir, before, mark, counted) {
     const log = stderr.since(mark).map((line) => `${line}\n`);
     await writeFile(new URL('chrome-stderr.log', dir), log.join(''));
-    if (seen.crashes > crashed || died(child)) await dumps.keep(dir).catch(ignore);
+    if (seen.crashes > counted.crashes || died(child)) await dumps.keep(dir).catch(ignore);
+    else if (seen.stops > counted.stops) await dumps.keep(dir, 0).catch(ignore);
     open -= 1;
     if (closed && open === 0) await dumps.remove();
     await bounded(Promise.all(pages.map((opened) => opened.probed())), 'probes', 30000);
@@ -603,9 +605,9 @@ export async function launch({
       server.overridden.clear();
       const pages = [];
       const mark = stderr.total;
-      const crashed = seen.crashes;
+      const counted = { crashes: seen.crashes, stops: seen.stops };
       open += 1;
-      t.after(() => finish(pages, browserContextId, dir, before, mark, crashed));
+      t.after(() => finish(pages, browserContextId, dir, before, mark, counted));
       const tab = async () => {
         const opened = page(cdp, await record.open(browserContextId), server, timeout, {
           stallAfter,
