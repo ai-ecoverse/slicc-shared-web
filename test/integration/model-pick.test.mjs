@@ -213,11 +213,18 @@ test('shard.cjs preloads the pick into each test file’s process only when a pi
   }
 });
 
-test('a skipped parent still runs when its callback can register subtests, so a child the pick keeps or never saw still runs', async () => {
+test('a skipped parent still runs when its callback registers subtests itself; one whose helper registers them is skipped, and a page helper is just a leaf', async () => {
   const dir = await fixture({
     sha: 'abc',
     skip: {
-      'd.test.mjs': ['old parent', 'helper parent', 'global parent', 'quiet leaf', 'plain leaf'],
+      'd.test.mjs': [
+        'old parent',
+        'helper parent',
+        'global parent',
+        'quiet leaf',
+        'plain leaf',
+        'page leaf',
+      ],
     },
   });
   await writeFile(
@@ -233,6 +240,8 @@ test('global parent', async () => {
 });
 test('quiet leaf', (t) => { t.diagnostic('x'); throw new Error('quiet leaf ran'); });
 test('plain leaf', () => { throw new Error('plain leaf ran'); });
+const page = (t) => { t.after(() => {}); return { goto: () => { throw new Error('page leaf ran'); } }; };
+test('page leaf', (t) => page(t).goto());
 `
   );
   const env = { ...process.env };
@@ -250,10 +259,14 @@ test('plain leaf', () => { throw new Error('plain leaf ran'); });
     },
   }).catch((error) => error);
   assert.match(stdout, /new child ran/);
-  assert.match(stdout, /helper child ran/);
   assert.match(stdout, /global child ran/);
-  assert.doesNotMatch(stdout, /quiet leaf ran|plain leaf ran/);
-  assert.match(stdout, /ℹ skipped 2\n/);
+  assert.doesNotMatch(stdout, /quiet leaf ran|plain leaf ran|page leaf ran/);
+  assert.doesNotMatch(
+    stdout,
+    /helper child ran/,
+    'the known trade: test-model-always or the merge queue covers it'
+  );
+  assert.match(stdout, /ℹ skipped 4\n/);
 });
 
 test('parents tells a leaf from a callback that may register subtests', async () => {
@@ -265,16 +278,20 @@ test('parents tells a leaf from a callback that may register subtests', async ()
     [(t) => t.assert.ok(true), false],
     [async (t) => t.test('x', () => {}), true],
     [(ctx) => ctx.it('x'), true],
-    [(t) => helper(1, t), true],
+    [(t) => helper(1, t), false],
     [({ test }) => test('x'), true],
+    [({ it: register }) => register('x'), true],
+    [({ signal }) => signal, false],
+    [(t) => t['test']('x'), true],
     [
       (t) => {
         const alias = t;
         return alias;
       },
-      true,
+      false,
     ],
-    [(t) => helper(...[t]), true],
+    [(t) => helper(...[t]), false],
+    [async (t) => (await helper(t)).goto('/'), false],
     [
       async function named(t) {
         await t.test('x');

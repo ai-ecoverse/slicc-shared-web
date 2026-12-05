@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { commitAll, initFixtureRepo } from '@ai-ecoverse/slicc-shared-web/testing';
 import {
+  absorb,
   boundary,
   choose,
   context,
@@ -1169,4 +1170,22 @@ test('a strict test is skipped like any other unless it is listed to always run'
   assert.deepEqual(choose(m, { ...base, always: ['**/*guard*.test.*'] }).skip, {
     [T('a')]: ['quiet'],
   });
+});
+
+test('a test the model knew as a leaf leaves the model once a run shows it with subtests, so the pick never skips its children', () => {
+  const m = model([entry(T('a'), 'grows'), entry(T('a'), 'leaf')]);
+  const xml = `<testsuites><testsuite name="grows"><testcase name="child" classname="grows" time="1" file="/w/${T('a')}"/></testsuite><testcase name="leaf" classname="test" time="1" file="/w/${T('a')}"/></testsuites>`;
+  const run = readRun(
+    [['0.xml', xml]],
+    { branch: 'gh-readonly-queue/main/pr-1', created: day('11-30') },
+    (path) => path.slice(3)
+  );
+  assert.deepEqual([...run.parents], [`${T('a')}\u0000grows`]);
+  absorb(m, run, new Set());
+  assert.equal(m.tests[`${T('a')}\u0000grows`], undefined);
+  assert.ok(m.tests[`${T('a')}\u0000child`]);
+  assert.ok(m.tests[`${T('a')}\u0000leaf`]);
+  assert.ok(
+    !(choose(m, { sha: 'x', sample: 0, files: [T('a')] }).skip[T('a')] ?? []).includes('grows')
+  );
 });

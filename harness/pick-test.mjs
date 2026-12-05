@@ -82,12 +82,11 @@ export function parents(fn) {
   if (REGISTERS.test(source.slice(Math.max(open, 0)))) return true;
   if (fn.length === 0) return false;
   const param = IDENT.exec(source)?.[1];
-  if (!param) return true;
+  if (!param)
+    return /^\s*(?:async\s+)?(?:function\b[^(]*)?\(\s*\{[^}]*\b(?:test|it)\b/.test(source);
   const body = source.slice(source.indexOf(param) + param.length);
   const name = param.replace(/\$/g, '\\$');
-  return new RegExp(
-    `\\b${name}\\s*(?:\\.\\s*(?:test|it)\\b|\\[|[,)\\]}])|[(,\\[{]\\s*${name}\\s*[,)\\]}]|\\.\\.\\.\\s*${name}\\b|=\\s*${name}\\b`
-  ).test(body);
+  return new RegExp(`\\b${name}\\s*(?:\\.\\s*(?:test|it)\\b|\\[)`).test(body);
 }
 
 function adjust(args, frame) {
