@@ -32,10 +32,8 @@ for (const [name, chrome] of [
   ['with coverage on', counted],
 ]) {
   test(`${name}, a service worker that stops and starts again answers its next fetch and isn't left crashed`, async (t) => {
-    const seen = [];
     const workers = [];
-    const off = chrome.cdp.on(({ method, params, sessionId }) => {
-      if (/ReloadedAfterCrash/.test(method)) seen.push(method);
+    const off = chrome.cdp.on(({ method, params }) => {
       if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'service_worker')
         workers.push(params.sessionId);
     });
@@ -43,10 +41,14 @@ for (const [name, chrome] of [
     const page = await controlled(chrome, t);
     assert.equal(await answered(page), 'from the worker');
     await page.send('ServiceWorker.enable');
+    const reloaded = chrome.cdp.waitEvent(
+      'Inspector.targetReloadedAfterCrash',
+      ({ sessionId }) => sessionId === workers[0]
+    );
     await page.send('ServiceWorker.stopAllWorkers');
     await sleep(500);
-    assert.equal(await answered(page), 'from the worker');
-    assert.ok(seen.includes('Inspector.targetReloadedAfterCrash'), seen.join());
+    const [text] = await Promise.all([answered(page), reloaded]);
+    assert.equal(text, 'from the worker');
     const { result } = await chrome.cdp.send(
       'Runtime.evaluate',
       { expression: 'typeof clients', returnByValue: true },
