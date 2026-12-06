@@ -336,7 +336,13 @@ let pruning = null;
 
 export const WAIT = 10000;
 
-export function unguarded(cdp) {
+function closedBy(what) {
+  return new Error(
+    `${what}: the suite closed this browser with close() before this call; a top-level after() runs as soon as the tests registered so far have ended, so one that closes the browser ahead of a top-level await closes it before the tests after that await`
+  );
+}
+
+export function unguarded(cdp, refused = () => false) {
   const listeners = new Set();
   let events = null;
   cdp.on((message) => {
@@ -359,7 +365,7 @@ export function unguarded(cdp) {
   };
   return {
     send: (method, params = {}, sessionId = undefined, ms = SEND_TIMEOUT) =>
-      cdp.send(method, params, sessionId, ms),
+      refused() ? Promise.reject(closedBy(method)) : cdp.send(method, params, sessionId, ms),
     on,
     off,
     get events() {
@@ -583,7 +589,7 @@ export async function launch({
   }
 
   return {
-    cdp: unguarded(cdp),
+    cdp: unguarded(cdp, () => closing !== null),
     url: server.url,
     pid: child.pid,
     exited: booted.exit,
@@ -593,6 +599,7 @@ export async function launch({
     requests: server.requests,
     overrides: server.overrides,
     async page(t) {
+      if (closing !== null) throw closedBy(`page(${JSON.stringify(t.name)})`);
       const suite = slug(basename(t.filePath ?? 'test', '.test.mjs'));
       const dir = new URL(`${suite}/${slug(t.name)}/`, artifacts);
       await mkdir(dir, { recursive: true });
@@ -609,6 +616,7 @@ export async function launch({
       open += 1;
       t.after(() => finish(pages, browserContextId, dir, before, mark, counted));
       const tab = async () => {
+        if (closing !== null) throw closedBy('tab()');
         const opened = page(cdp, await record.open(browserContextId), server, timeout, {
           stallAfter,
           stall: async (tag, png, pending) => {
