@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { platform } from 'node:process';
 import { after, test } from 'node:test';
 import { bounded, sleep, TIMED_OUT } from '../../harness/util.mjs';
@@ -42,13 +42,7 @@ if (mode === 'cdp' || mode === 'stubborn') {
       fs.writeSync(4, JSON.stringify(answer) + '\\0');
       if (method !== 'Browser.close') continue;
       if (mode === 'cdp') setTimeout(() => process.exit(0), 50);
-      else setImmediate(() => {
-        for (;;) {
-          try {
-            fs.mkdirSync(profile);
-          } catch {}
-        }
-      });
+      else process.on('SIGUSR1', () => fs.mkdirSync(profile, { recursive: true }));
     }
   });
 }
@@ -114,6 +108,9 @@ const outlived = `const { ChildProcess } = await import('node:child_process');
   });
   const closed = await chrome.close();
   const again = await chrome.close();
+  const { existsSync } = await import('node:fs');
+  signal(pid, 'SIGUSR1');
+  while (!existsSync(chrome.profile)) await new Promise((resolve) => setTimeout(resolve, 10));
   signal(-pid, 'SIGKILL');
   const exit = await chrome.exited;
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -228,14 +225,17 @@ test('close() of a browser that outlives its bounded waits reports the exit unco
   const outcome = await fail('stubborn', { extension: false }, undefined, outlived);
   const { closed, same, exit, seen, pid, profile } = outcome.result;
   assert.ok(pid > 0, outcome.stderr);
+  const dumps = closed.dirs[1] ?? '';
   assert.deepEqual(closed, {
     pid,
     exited: false,
     code: null,
     signal: null,
-    dirs: [profile],
+    dirs: [profile, dumps],
     display: null,
   });
+  assert.equal(dirname(dumps), dirname(profile));
+  assert.match(basename(dumps), /^slicc-crashes-/);
   assert.equal(same, true, 'a second close() gives the same result');
   assert.deepEqual(exit, { pid, code: null, signal: 'SIGKILL' });
   assert.equal(seen, 1);
