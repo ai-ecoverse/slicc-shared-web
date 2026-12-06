@@ -218,8 +218,10 @@ export async function abandon(held, error) {
   throw error;
 }
 
-export async function leftover(dirs, screen) {
-  const present = await Promise.all(dirs.map((dir) => lstat(dir).then(() => dir, ignore)));
+export async function leftover(dirs, screen, running = false) {
+  const present = running
+    ? dirs
+    : await Promise.all(dirs.map((dir) => lstat(dir).then(() => dir, ignore)));
   const xvfb = screen.child;
   const up = xvfb && xvfb.exitCode === null && xvfb.signalCode === null;
   return { dirs: Object.freeze(present.filter(Boolean)), display: up ? screen.env.DISPLAY : null };
@@ -529,9 +531,10 @@ export async function launch({
     closed = true;
     if (open === 0) await dumps.remove();
     await server.close();
-    const left = await leftover([userData, dumps.dir], screen);
-    const { code = null, signal = null } = ended ?? {};
-    return Object.freeze({ pid: child.pid, exited: ended !== null, code, signal, ...left });
+    const settled = ended;
+    const left = await leftover([userData, dumps.dir], screen, settled === null);
+    const { code = null, signal = null } = settled ?? {};
+    return Object.freeze({ pid: child.pid, exited: settled !== null, code, signal, ...left });
   }
 
   async function tabs() {
