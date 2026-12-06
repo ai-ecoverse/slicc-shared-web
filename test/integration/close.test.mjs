@@ -62,3 +62,40 @@ test('exited resolves once when the browser dies before close(), and close() con
   const closed = await confirmed(chrome, count);
   assert.equal(closed.signal, 'SIGKILL');
 });
+
+test('page() after close() names close(), not the exit of the browser it closed', async (t) => {
+  const chrome = await launch({ roots, coverage: [], profile: false });
+  t.after(() => chrome.close());
+  let page = null;
+  await t.test('opens a page', async (inner) => {
+    page = await chrome.page(inner);
+    await page.goto('/');
+  });
+  await chrome.close();
+  const refused = (what) => (error) => {
+    assert.ok(
+      error.message.startsWith(`${what}: the suite closed this browser with close() before`),
+      error.message
+    );
+    assert.match(
+      error.message,
+      /a top-level after\(\) runs as soon as the tests registered so far have ended/
+    );
+    assert.doesNotMatch(error.message, /exited/);
+    return true;
+  };
+  await assert.rejects(chrome.page(t), refused(`page(${JSON.stringify(t.name)})`));
+  await assert.rejects(page.tab(), refused('tab()'));
+  await assert.rejects(chrome.cdp.send('Target.getTargets'), refused('Target.getTargets'));
+});
+
+test('page() after the browser exits on its own still reports the exit', async (t) => {
+  const chrome = await launch({ roots, coverage: [], profile: false });
+  t.after(() => chrome.close());
+  process.kill(chrome.pid, 'SIGKILL');
+  await chrome.exited;
+  await assert.rejects(
+    chrome.page(t),
+    /^Error: Target\.createBrowserContext: browser exited with SIGKILL/
+  );
+});
