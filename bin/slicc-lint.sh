@@ -28,4 +28,5 @@ fi
 checked slicc-lint-comments "$bin/slicc-lint-comments.sh"
 checked slicc-no-unit-tests "$bin/slicc-no-unit-tests.sh"
 checked slicc-agents-md "$bin/slicc-agents-md.sh"
+checked slicc-lint-suites "$bin/slicc-lint-suites.mjs"
 printf 'slicc-lint: PASS\n'
