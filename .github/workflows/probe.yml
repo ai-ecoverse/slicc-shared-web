@@ -1,0 +1,96 @@
+name: WebGL2 probe
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [cloud-run-job, ubuntu-latest]
+        chrome: [158.0.8127.107, 159.0.8154.59, 160.0.8195.7]
+        mesa: [image]
+        include:
+          - runner: ubuntu-latest
+            chrome: 158.0.8127.107
+            mesa: installed
+          - runner: ubuntu-latest
+            chrome: 159.0.8154.59
+            mesa: installed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci --ignore-scripts
+
+      - name: Runner
+        run: |
+          echo "runner=$RUNNER_NAME os=$RUNNER_OS env=${RUNNER_ENVIRONMENT:-} uid=$(id -u) nproc=$(nproc)"
+          sudo -n true 2>/dev/null && echo "sudo: yes" || echo "sudo: no"
+          cat /etc/os-release || true
+          uname -a
+          echo "DISPLAY=${DISPLAY:-}"
+          command -v Xvfb || echo "no Xvfb"
+          dpkg-query -W -f '${Package} ${Version}\n' 2>/dev/null | grep -i -E 'mesa|libgl|libegl|libgles|vulkan|lavapipe|libdrm|libgbm|xvfb|xserver|llvm' || echo "no matching packages"
+          ldconfig -p | grep -E 'libGL\.|libGLX|libEGL|libGLESv2|libvulkan|libgbm|libGLX_mesa|libEGL_mesa' || echo "no GL libraries in ldconfig"
+          ls /usr/lib/x86_64-linux-gnu/dri /usr/lib/dri 2>/dev/null || echo "no dri directory"
+          ls /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>/dev/null || echo "no vulkan icd"
+          ls /usr/share/glvnd/egl_vendor.d 2>/dev/null || echo "no egl vendor"
+
+      - name: Mesa
+        if: matrix.mesa == 'installed'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgles2 libgbm1 mesa-vulkan-drivers libvulkan1 mesa-utils
+          dpkg-query -W -f '${Package} ${Version}\n' | grep -i -E 'mesa|vulkan|libgl|libegl'
+
+      - name: Chrome
+        env:
+          CHROME: ${{ matrix.chrome }}
+        run: |
+          DEPS=
+          if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then DEPS=1; fi
+          npx --yes --package @ai-ecoverse/slicc-cdp slicc-cdp install-browser ${DEPS:+--with-deps} --version "$CHROME"
+          browser=$(npx --yes --package @ai-ecoverse/slicc-cdp slicc-cdp find-browser --version "$CHROME" | tail -1)
+          echo "BROWSER=$browser" >> "$GITHUB_ENV"
+          find "$(dirname "$browser")" -maxdepth 1 \( -name '*.so' -o -name '*.json' \) -print
+
+      - name: Display
+        run: |
+          if ! command -v Xvfb > /dev/null; then
+            if [ "$(id -u)" = 0 ]; then apt-get update -qq && apt-get install -y -qq xvfb
+            elif sudo -n true 2>/dev/null; then sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+            else echo "no Xvfb and no root"; exit 1
+            fi
+          fi
+          Xvfb :97 -screen 0 1920x1080x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          for _ in $(seq 50); do [ -S /tmp/.X11-unix/X97 ] && break; sleep 0.2; done
+          if command -v glxinfo > /dev/null; then DISPLAY=:97 glxinfo -B 2>&1 | head -30; else echo "no glxinfo"; fi
+          if command -v eglinfo > /dev/null; then DISPLAY=:97 eglinfo -B 2>&1 | head -60; else echo "no eglinfo"; fi
+          if command -v vulkaninfo > /dev/null; then vulkaninfo --summary 2>&1 | head -40; else echo "no vulkaninfo"; fi
+
+      - name: Probe
+        env:
+          CHROME: ${{ matrix.chrome }}
+          RUNNER_CLASS: ${{ matrix.runner }} mesa=${{ matrix.mesa }}
+        run: |
+          out="$RUNNER_TEMP/probe"
+          node probe/webgl.mjs "$BROWSER" "$CHROME" "$out"
+          node probe/summary.mjs "$out" "$RUNNER_CLASS chrome $CHROME" >> "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: probe-${{ matrix.runner }}-${{ matrix.chrome }}-${{ matrix.mesa }}
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: ignore
