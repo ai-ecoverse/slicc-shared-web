@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { basename, relative } from 'node:path';
 import { cwd } from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -6,7 +6,7 @@ import * as mcrUtil from 'monocart-coverage-reports/util';
 import { CRASHED } from './cdp.mjs';
 import { targetLog } from './targets.mjs';
 import { trace } from './trace.mjs';
-import { bounded, ignore, RECORDED, raw, samples, sleep, TIMED_OUT } from './util.mjs';
+import { bounded, ignore, keep, raw, samples, sleep, TIMED_OUT } from './util.mjs';
 
 const Util = mcrUtil.Util ?? mcrUtil.default;
 
@@ -388,7 +388,7 @@ export function recorder(
     run = {
       context,
       dir,
-      file: `${name}${RECORDED}`,
+      file: name,
       scripts: new Map(),
       writes: [],
       console: early.splice(0),
@@ -405,12 +405,10 @@ export function recorder(
     const scripts = [...current.scripts.values()];
     const entries = await Promise.all(scripts.map((script) => entry(server, script)));
     const found = { profiles: current.profiles, self: current.self };
-    await mkdir(raw, { recursive: true });
-    await mkdir(samples, { recursive: true });
     await Promise.all([
       writeFile(new URL('targets.log', current.dir), targets.text()),
-      writeFile(new URL(current.file, raw), JSON.stringify(entries.filter(Boolean))),
-      writeFile(new URL(current.file, samples), JSON.stringify(found)),
+      keep(raw, current.file, JSON.stringify(entries.filter(Boolean))),
+      keep(samples, current.file, JSON.stringify(found)),
       writeFile(
         new URL('console.log', current.dir),
         current.console.map((line) => `${line}\n`).join('')
