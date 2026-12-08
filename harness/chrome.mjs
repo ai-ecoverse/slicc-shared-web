@@ -21,7 +21,7 @@ import {
 import { page } from './page.mjs';
 import { autoAttach, breakpoints, recorder, unpaused } from './recorder.mjs';
 import { serve } from './server.mjs';
-import { artifacts, bounded, ignore, names, sleep, TIMED_OUT } from './util.mjs';
+import { artifacts, bounded, ignore, names, sleep, slug, TIMED_OUT } from './util.mjs';
 
 export const flags = [
   '--remote-debugging-port=0',
@@ -337,6 +337,27 @@ export async function prune(dir = tmpdir(), grace = GRACE) {
 
 let pruning = null;
 
+const claimed = new Map();
+
+export function namespace(name) {
+  if (name === undefined) return '';
+  const label = typeof name === 'string' ? slug(name) : '';
+  if (label === '') {
+    const shown = typeof name === 'string' ? JSON.stringify(name) : String(name);
+    throw new TypeError(`launch: name must be a string with a letter or digit, got ${shown}`);
+  }
+  return `${label}/`;
+}
+
+export function place(base, owner, claims = claimed) {
+  let dir = base;
+  for (let n = 2; (claims.get(dir.href) ?? owner) !== owner; n += 1) {
+    dir = new URL(`browser-${n}/`, base);
+  }
+  claims.set(dir.href, owner);
+  return dir;
+}
+
 export const WAIT = 10000;
 
 function closedBy(what) {
@@ -491,7 +512,10 @@ export async function launch({
   nice = niceByDefault(),
   persistent = false,
   executable,
+  name,
 } = {}) {
+  const space = namespace(name);
+  const owner = Symbol('launch');
   const builtin = builtinWanted(extension, inherited);
   const browser = executable === undefined ? await executablePath() : explicit(executable);
   pruning ??= prune();
@@ -608,7 +632,7 @@ export async function launch({
     async page(t) {
       if (closing !== null) throw closedBy(`page(${JSON.stringify(t.name)})`);
       const named = names(t);
-      const dir = new URL(`${named.suite}/${named.test}/`, artifacts);
+      const dir = place(new URL(`${named.suite}/${named.test}/${space}`, artifacts), owner);
       await mkdir(dir, { recursive: true });
       const { browserContextId } = shared ? {} : await cdp.send('Target.createBrowserContext');
       const before = new Set(shared ? await tabs() : []);
