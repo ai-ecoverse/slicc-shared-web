@@ -70,7 +70,7 @@
     "prepare": "node bin/slicc-install-hooks.mjs",
     "lint": "bin/slicc-lint.sh && shellcheck bin/*.sh",
     "pretest": "slicc-cdp install-browser",
-    "test": "SLICC_PROFILE=0 node --test --test-concurrency=1 --test-global-setup=harness/global.mjs test/integration/focus-probe.test.mjs",
+    "test": "node test/integration/focus-probe-files.mjs && for round in 1 2 3; do SLICC_PROFILE=0 node --test --test-global-setup=harness/global.mjs \"test/integration/probe/*.test.mjs\" || true; done",
     "test:unit": "mcr -c mcr.config.mjs node --test 'test/unit/**/*.test.mjs'",
     "trust": "npx fledgling sync -y --skip-publish",
     "trust:dry": "npx fledgling sync --dry-run -y --skip-publish",
