@@ -1,7 +1,11 @@
+import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import { cwd } from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 export const TIMED_OUT = Symbol('timed out');
+export const NAME_MAX = 255;
+export const RECORDED = '.json';
 
 const project = pathToFileURL(`${cwd()}/`);
 
@@ -28,9 +32,26 @@ export async function bounded(promise, label, ms = 10000) {
   return result;
 }
 
-export function slug(text) {
+function words(text) {
   return text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '');
+}
+
+function fit(name, key, reserve = 0) {
+  const room = NAME_MAX - reserve;
+  if (name.length <= room) return name;
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 10);
+  return `${name.slice(0, room - hash.length - 1).replace(/-+$/, '')}-${hash}`;
+}
+
+export function slug(text) {
+  return fit(words(text), text);
+}
+
+export function names(t) {
+  const suite = slug(basename(t.filePath ?? 'test', '.test.mjs'));
+  const recording = fit(`${suite}-${words(t.name)}`, `${suite}\0${t.name}`, RECORDED.length);
+  return { suite, test: slug(t.name), recording };
 }
