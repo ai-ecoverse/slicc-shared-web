@@ -6,10 +6,11 @@ const chrome = await launch({
   roots: [['/', 'test/integration/page/']],
   isolated: true,
   realistic: true,
+  focused: true,
 });
 after(() => chrome.close());
 
-test('a realistic browser leaves focus to the window manager: a tab behind another one loses it', async (t) => {
+test('a realistic browser leaves focus to the window manager even with focused: true: a tab behind another one loses it', async (t) => {
   const page = await chrome.page(t);
   await page.goto('/');
   const second = await page.tab();

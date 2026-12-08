@@ -405,7 +405,7 @@ export function unguarded(cdp, refused = () => false) {
 
 async function boot(held, options) {
   const { found, browser, builtin, coverage, exits, intercept, args, profile } = options;
-  const { realistic, headless, nice } = options;
+  const { realistic, headless, nice, focused } = options;
   const server = await serve(options);
   held.server = server;
   const fromExtension = extensionSource(found);
@@ -444,7 +444,7 @@ async function boot(held, options) {
     coverage,
     exits: await breakpoints(server, exits),
     profiling: profile,
-    focused: !realistic,
+    focused: focused && !realistic,
   });
   const remote = await cdn(cdp, intercept);
   const attaching = autoAttach({ coverage, profiling: profile });
@@ -485,6 +485,7 @@ export async function launch({
   stallAfter,
   profile = inherited.SLICC_PROFILE === '1',
   realistic = false,
+  focused = true,
   headless = headlessByDefault(),
   nice = niceByDefault(),
   persistent = false,
@@ -510,6 +511,7 @@ export async function launch({
     args,
     profile,
     realistic,
+    focused,
     headless,
     nice,
   }).catch((error) => abandon(held, error));
