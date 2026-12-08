@@ -444,6 +444,7 @@ async function boot(held, options) {
     coverage,
     exits: await breakpoints(server, exits),
     profiling: profile,
+    focused: !realistic,
   });
   const remote = await cdn(cdp, intercept);
   const attaching = autoAttach({ coverage, profiling: profile });
