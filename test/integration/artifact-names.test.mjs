@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { launch, namespace } from '../../harness/chrome.mjs';
 import { slug as exported } from '../../harness/index.mjs';
 import { NAME_MAX, names, RECORDED, slug } from '../../harness/util.mjs';
 
@@ -76,4 +77,25 @@ test('names that differ only past the cut, or only in case and punctuation, stay
   assert.equal(one.test, two.test);
   assert.notEqual(one.recording, two.recording);
   assert.ok(bytes(`${one.recording}${RECORDED}`) <= NAME_MAX);
+});
+
+test('a launch name is slugged, and one with no letter or digit, or no string, is refused before Chrome starts', async () => {
+  assert.equal(namespace(undefined), '');
+  assert.equal(namespace('Guest Browser'), 'guest-browser/');
+  const refused = [
+    ['', '""'],
+    ['--', '"--"'],
+    ['!!!', '"!!!"'],
+    [42, '42'],
+    [null, 'null'],
+    [Symbol('x'), 'Symbol(x)'],
+  ];
+  for (const [name, shown] of refused) {
+    const message = `launch: name must be a string with a letter or digit, got ${shown}`;
+    assert.throws(() => namespace(name), { name: 'TypeError', message });
+    await assert.rejects(launch({ name, executable: join(scratch, 'no-chrome') }), {
+      name: 'TypeError',
+      message,
+    });
+  }
 });
