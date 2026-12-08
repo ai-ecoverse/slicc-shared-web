@@ -202,7 +202,7 @@ export function retain(scripts, result) {
 
 export function commands(
   { type, url },
-  { coverage = ['/'], exits = new Map(), profiling, focused = true } = {}
+  { coverage = ['/'], exits = new Map(), profiling, focused = false } = {}
 ) {
   const collecting = coverage.length > 0;
   const watching = collecting || Boolean(profiling);
@@ -243,7 +243,7 @@ function destination(run, target, early) {
 export function recorder(
   cdp,
   server,
-  { coverage = ['/'], exits = new Map(), profiling, focused = true } = {}
+  { coverage = ['/'], exits = new Map(), profiling, focused = false } = {}
 ) {
   const collecting = coverage.length > 0;
   const watching = collecting || Boolean(profiling);

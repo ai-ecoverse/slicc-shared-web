@@ -26,6 +26,7 @@ import { artifacts, bounded, ignore, names, sleep, TIMED_OUT } from './util.mjs'
 export const flags = [
   '--remote-debugging-port=0',
   '--remote-debugging-pipe',
+  '--allow-pre-commit-input',
   '--no-first-run',
   '--no-default-browser-check',
   '--no-sandbox',
@@ -485,7 +486,7 @@ export async function launch({
   stallAfter,
   profile = inherited.SLICC_PROFILE === '1',
   realistic = false,
-  focused = true,
+  focused = false,
   headless = headlessByDefault(),
   nice = niceByDefault(),
   persistent = false,
