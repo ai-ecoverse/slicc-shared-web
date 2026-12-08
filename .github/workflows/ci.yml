@@ -27,7 +27,7 @@ jobs:
       id-token: write
       attestations: write
     with:
-      shards: 1
+      shards: 10
       flaky-retry: 3
       windows-test: ${{ contains(github.event.pull_request.labels.*.name, 'windows') && 'node -e "process.platform===''win32''||process.exit(1)"' || '' }}
       lint: |
