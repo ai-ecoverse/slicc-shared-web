@@ -35,20 +35,20 @@ test('with focused: true a tab behind another, and the tab a popup covers, stay 
   const state = () =>
     new Promise((resolve) => {
       let frames = 0;
+      const done = (drawing) =>
+        resolve({
+          visible: document.visibilityState === 'visible',
+          focused: document.hasFocus(),
+          drawing,
+        });
+      const timer = setTimeout(() => done(false), 5000);
       const step = () => {
         frames += 1;
-        requestAnimationFrame(step);
+        if (frames < 2) return requestAnimationFrame(step);
+        clearTimeout(timer);
+        done(true);
       };
       requestAnimationFrame(step);
-      setTimeout(
-        () =>
-          resolve({
-            visible: document.visibilityState === 'visible',
-            focused: document.hasFocus(),
-            drawing: frames > 0,
-          }),
-        1000
-      );
     });
   const all = { visible: true, focused: true, drawing: true };
   assert.deepEqual(await popup(state), all, 'the popup the page opened');
