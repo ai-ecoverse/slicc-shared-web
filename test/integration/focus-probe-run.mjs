@@ -106,3 +106,48 @@ const names = Object.keys(variants);
 for (let wave = 0; wave < 2; wave++) {
   await Promise.all(names.flatMap((name) => [0, 1, 2].map((index) => one(name, wave, index))));
 }
+
+async function warm(name, args) {
+  const hooks = [];
+  const t = {
+    name: `warm-${name}`,
+    filePath: 'focus-probe.test.mjs',
+    after: (fn) => hooks.push(fn),
+  };
+  const chrome = await launch({
+    roots: [['/', 'test/integration/page/']],
+    isolated: true,
+    focused: false,
+    args,
+    coverage: [],
+  });
+  const tally = { same: 0, fresh: 0, runs: 0 };
+  try {
+    const page = await chrome.page(t);
+    await page.goto('/');
+    for (let i = 0; i < 10; i++) {
+      await page.goto(i % 2 ? '/' : '/plain.html');
+      await page.goto('/');
+      await page.evaluate(clear);
+      await page.type('abc');
+      await sleep(300);
+      if ((await page.evaluate(state)).value === 'abc') tally.same += 1;
+      const other = await page.tab();
+      await other.goto('/');
+      await other.evaluate(clear);
+      await other.type('abc');
+      await sleep(300);
+      if ((await other.evaluate(state)).value === 'abc') tally.fresh += 1;
+      await other.close();
+      tally.runs += 1;
+    }
+  } catch (error) {
+    tally.error = error.message.split('\n')[0];
+  } finally {
+    for (const hook of hooks) await hook().catch(() => undefined);
+    await chrome.close();
+  }
+  console.log(`PROBE-WARM ${name} shard=${shard} ${JSON.stringify(tally)}`);
+}
+
+await Promise.all([warm('off', []), warm('commit', commit)]);
