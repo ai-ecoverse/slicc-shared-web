@@ -200,7 +200,10 @@ export function retain(scripts, result) {
   return scripts;
 }
 
-export function commands({ type, url }, { coverage = ['/'], exits = new Map(), profiling } = {}) {
+export function commands(
+  { type, url },
+  { coverage = ['/'], exits = new Map(), profiling, focused = true } = {}
+) {
   const collecting = coverage.length > 0;
   const watching = collecting || Boolean(profiling);
   const nested = { autoAttach: true, waitForDebuggerOnStart: watching, flatten: true };
@@ -223,6 +226,7 @@ export function commands({ type, url }, { coverage = ['/'], exits = new Map(), p
   }
   if (type === 'page') {
     list.push(['Network.enable'], ['Page.enable']);
+    if (focused) list.push(['Emulation.setFocusEmulationEnabled', { enabled: true }]);
     if (watching) {
       list.push(['Debugger.enable'], ['Page.addScriptToEvaluateOnNewDocument', { source: unload }]);
     }
@@ -236,7 +240,11 @@ function destination(run, target, early) {
   return same && target && run.console;
 }
 
-export function recorder(cdp, server, { coverage = ['/'], exits = new Map(), profiling } = {}) {
+export function recorder(
+  cdp,
+  server,
+  { coverage = ['/'], exits = new Map(), profiling, focused = true } = {}
+) {
   const collecting = coverage.length > 0;
   const watching = collecting || Boolean(profiling);
   const sessions = new Map();
@@ -284,7 +292,7 @@ export function recorder(cdp, server, { coverage = ['/'], exits = new Map(), pro
 
   function attach({ sessionId, targetInfo, waitingForDebugger }) {
     if (profiled.has(targetInfo.type)) sessions.set(sessionId, targetInfo);
-    const list = commands(targetInfo, { coverage, exits, profiling });
+    const list = commands(targetInfo, { coverage, exits, profiling, focused });
     if (waitingForDebugger) list.push(['Runtime.runIfWaitingForDebugger']);
     const ready = Promise.all(
       list.map(([method, params]) => targets.send(method, params, sessionId))
