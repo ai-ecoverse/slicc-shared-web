@@ -25,29 +25,17 @@ const track = () => {
 const emulate = (page, enabled) => page.send('Emulation.setFocusEmulationEnabled', { enabled });
 const none = async () => {};
 const front = (page) => page.send('Page.bringToFront');
+const painted = (page) =>
+  page.until(
+    () => performance.getEntriesByType('paint').length > 0 && document.activeElement?.id === 'field'
+  );
+const commit = ['--allow-pre-commit-input'];
 const variants = {
   off: { focused: false },
   default: { focused: true },
-  around: {
-    focused: false,
-    input: async (page, text) => {
-      await emulate(page, true);
-      await page.type(text);
-      await emulate(page, false);
-    },
-  },
-  settled: {
-    focused: false,
-    input: async (page, text) => {
-      await emulate(page, true);
-      await sleep(500);
-      await page.type(text);
-      await emulate(page, false);
-    },
-  },
-  front: { focused: false, before: front },
-  open: { focused: false, open: front },
-  until: { focused: true, after: (page) => emulate(page, false) },
+  commit: { focused: false, args: commit },
+  both: { focused: true, args: commit },
+  painted: { focused: false, before: painted },
 };
 
 const clear = () => {
@@ -77,6 +65,7 @@ async function one(name, wave, index) {
     roots: [['/', 'test/integration/page/']],
     isolated: true,
     focused: variant.focused,
+    args: variant.args ?? [],
     coverage: [],
   });
   const row = { name, wave, index, shard };
@@ -114,6 +103,6 @@ async function one(name, wave, index) {
 }
 
 const names = Object.keys(variants);
-for (let wave = 0; wave < 3; wave++) {
-  await Promise.all(names.flatMap((name) => [0, 1].map((index) => one(name, wave, index))));
+for (let wave = 0; wave < 2; wave++) {
+  await Promise.all(names.flatMap((name) => [0, 1, 2].map((index) => one(name, wave, index))));
 }
