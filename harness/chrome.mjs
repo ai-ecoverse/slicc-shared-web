@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { getPriority, setPriority, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { env as inherited } from 'node:process';
 import { promisify } from 'node:util';
 import { executablePath, explicit } from './browser.mjs';
@@ -21,7 +21,7 @@ import {
 import { page } from './page.mjs';
 import { autoAttach, breakpoints, recorder, unpaused } from './recorder.mjs';
 import { serve } from './server.mjs';
-import { artifacts, bounded, ignore, sleep, slug, TIMED_OUT } from './util.mjs';
+import { artifacts, bounded, ignore, names, sleep, TIMED_OUT } from './util.mjs';
 
 export const flags = [
   '--remote-debugging-port=0',
@@ -603,12 +603,12 @@ export async function launch({
     overrides: server.overrides,
     async page(t) {
       if (closing !== null) throw closedBy(`page(${JSON.stringify(t.name)})`);
-      const suite = slug(basename(t.filePath ?? 'test', '.test.mjs'));
-      const dir = new URL(`${suite}/${slug(t.name)}/`, artifacts);
+      const named = names(t);
+      const dir = new URL(`${named.suite}/${named.test}/`, artifacts);
       await mkdir(dir, { recursive: true });
       const { browserContextId } = shared ? {} : await cdp.send('Target.createBrowserContext');
       const before = new Set(shared ? await tabs() : []);
-      record.begin(browserContextId, dir, `${suite}-${slug(t.name)}`);
+      record.begin(browserContextId, dir, named.recording);
       server.requests.length = 0;
       visited.clear();
       server.overrides.clear();

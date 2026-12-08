@@ -6,7 +6,7 @@ import * as mcrUtil from 'monocart-coverage-reports/util';
 import { CRASHED } from './cdp.mjs';
 import { targetLog } from './targets.mjs';
 import { trace } from './trace.mjs';
-import { bounded, ignore, raw, samples, sleep, TIMED_OUT } from './util.mjs';
+import { bounded, ignore, RECORDED, raw, samples, sleep, TIMED_OUT } from './util.mjs';
 
 const Util = mcrUtil.Util ?? mcrUtil.default;
 
@@ -380,7 +380,7 @@ export function recorder(cdp, server, { coverage = ['/'], exits = new Map(), pro
     run = {
       context,
       dir,
-      name,
+      file: `${name}${RECORDED}`,
       scripts: new Map(),
       writes: [],
       console: early.splice(0),
@@ -401,8 +401,8 @@ export function recorder(cdp, server, { coverage = ['/'], exits = new Map(), pro
     await mkdir(samples, { recursive: true });
     await Promise.all([
       writeFile(new URL('targets.log', current.dir), targets.text()),
-      writeFile(new URL(`${current.name}.json`, raw), JSON.stringify(entries.filter(Boolean))),
-      writeFile(new URL(`${current.name}.json`, samples), JSON.stringify(found)),
+      writeFile(new URL(current.file, raw), JSON.stringify(entries.filter(Boolean))),
+      writeFile(new URL(current.file, samples), JSON.stringify(found)),
       writeFile(
         new URL('console.log', current.dir),
         current.console.map((line) => `${line}\n`).join('')
