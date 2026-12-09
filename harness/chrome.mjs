@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { getPriority, setPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { env as inherited } from 'node:process';
+import { env as inherited, platform as os } from 'node:process';
 import { promisify } from 'node:util';
 import { executablePath, explicit } from './browser.mjs';
 import { cdn } from './cdn.mjs';
@@ -71,8 +71,17 @@ export function lower(pid, nice = NICE) {
   }
 }
 
-export const modeFlags = (headless) =>
-  headless ? ['--headless=new'] : ['--enable-unsafe-swiftshader'];
+export const SOFTWARE_WEBGL = [
+  '--use-gl=angle',
+  '--use-angle=swiftshader-webgl',
+  '--enable-unsafe-swiftshader',
+];
+
+export function modeFlags(headless, platform = os) {
+  if (platform === 'linux')
+    return headless ? ['--headless=new', ...SOFTWARE_WEBGL] : [...SOFTWARE_WEBGL];
+  return headless ? ['--headless=new'] : ['--enable-unsafe-swiftshader'];
+}
 
 export function commandLine(
   profile,
@@ -80,7 +89,8 @@ export function commandLine(
   extra = [],
   realistic = false,
   builtin = false,
-  headless = headlessByDefault()
+  headless = headlessByDefault(),
+  platform = os
 ) {
   const loaded = builtin || extensions.length > 0;
   const dropped = new Set([
@@ -89,7 +99,7 @@ export function commandLine(
   ]);
   const base = flags.filter((flag) => !dropped.has(flag));
   const load = loaded ? ['--enable-unsafe-extension-debugging'] : [];
-  const mode = modeFlags(headless && !realistic);
+  const mode = modeFlags(headless && !realistic, platform);
   return [...mode, ...base, ...load, ...extra, `--user-data-dir=${profile}`, 'about:blank'];
 }
 
