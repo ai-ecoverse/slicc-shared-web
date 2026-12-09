@@ -14,12 +14,12 @@ export function job(name) {
 }
 
 export function jobEnv(name) {
-  const body = /\n {4}env:\n((?: {6}[A-Z_]+: .*\n)+)/.exec(job(name))?.[1] ?? '';
+  const body = /\n {4}env:\n((?: {6}(?:[A-Z_]+: |# renovate: ).*\n)+)/.exec(job(name))?.[1] ?? '';
   return Object.fromEntries(
     body
       .trimEnd()
       .split('\n')
-      .filter(Boolean)
+      .filter((line) => line && !line.startsWith('      # renovate: '))
       .map((line) => /^ {6}([A-Z_]+): (.*)$/.exec(line).slice(1))
   );
 }

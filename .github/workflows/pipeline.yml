@@ -1302,6 +1302,8 @@ jobs:
       CLAUDE_FALLBACK_MODEL: ${{ vars.CERT_BEDROCK_FALLBACK_MODEL || 'global.anthropic.claude-sonnet-5-5' }}
       CODEX_MODEL: ${{ vars.CODEX_BEDROCK_MODEL || 'global.openai.gpt-6.1-sol' }}
       CODEX_FALLBACK_MODEL: ${{ vars.CODEX_BEDROCK_FALLBACK_MODEL || vars.CODEX_BEDROCK_MODEL || 'global.openai.gpt-6.1-sol' }}
+      # renovate: datasource=npm depName=@openai/codex
+      CODEX_VERSION: 0.173.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1535,6 +1537,7 @@ jobs:
           prompt-file: ${{ runner.temp }}/review/prompt.txt
           output-schema: ${{ env.FINDINGS_SCHEMA }}
           codex-home: ${{ runner.temp }}/codex-home
+          codex-version: ${{ env.CODEX_VERSION }}
           model: ${{ env.CODEX_MODEL }}
           sandbox: danger-full-access
           safety-strategy: ${{ runner.environment == 'github-hosted' && 'drop-sudo' || 'unsafe' }}
@@ -1576,6 +1579,7 @@ jobs:
           prompt-file: ${{ runner.temp }}/review/prompt.txt
           output-schema: ${{ env.FINDINGS_SCHEMA }}
           codex-home: ${{ runner.temp }}/codex-home
+          codex-version: ${{ env.CODEX_VERSION }}
           model: ${{ env.CODEX_FALLBACK_MODEL }}
           sandbox: danger-full-access
           safety-strategy: ${{ runner.environment == 'github-hosted' && 'drop-sudo' || 'unsafe' }}
