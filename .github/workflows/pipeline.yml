@@ -1303,7 +1303,7 @@ jobs:
       CODEX_MODEL: ${{ vars.CODEX_BEDROCK_MODEL || 'global.openai.gpt-6.1-sol' }}
       CODEX_FALLBACK_MODEL: ${{ vars.CODEX_BEDROCK_FALLBACK_MODEL || vars.CODEX_BEDROCK_MODEL || 'global.openai.gpt-6.1-sol' }}
       # renovate: datasource=npm depName=@openai/codex
-      CODEX_VERSION: 0.173.0
+      CODEX_VERSION: 0.174.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
