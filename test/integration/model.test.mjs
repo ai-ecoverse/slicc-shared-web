@@ -942,6 +942,17 @@ test('select on a pull request takes the newest model built before the commit, r
   assert.deepEqual(build.pick.skip, {});
   assert.deepEqual(build.pick.changed, [T('changed')]);
   assert.match(build.stdout, /model: running every test \(test-model is build\)/);
+  const full = cliRun(dir, 'select', fixture, {
+    ...env,
+    FULL: '**/*changed*.test.mjs\n**/package.json',
+  });
+  assert.deepEqual(full.pick.skip, {});
+  assert.equal(full.pick.model, null);
+  assert.match(
+    full.stdout,
+    /model: running every test \(the pull request changes test\/integration\/changed\.test\.mjs, which matches test-model-full\)/
+  );
+  assert.deepEqual(cliRun(dir, 'select', fixture, { ...env, FULL: '**/package.json' }).pick, pick);
   const broken = cliRun(
     dir,
     'select',
@@ -1077,6 +1088,7 @@ test('without settings the model reads GitHub, builds only, and uses the documen
     value: 7200,
     strict: [],
     always: [],
+    full: [],
     quiet: [],
     glob: 'test/integration/**/*.test.mjs',
     out: 'model',

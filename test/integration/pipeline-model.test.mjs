@@ -31,12 +31,17 @@ test('the test model inputs default to building the model only, a 10% sample, a 
   assert.deepEqual(input('test-model-window'), ['number', '30']);
   assert.deepEqual(input('test-model-value'), ['number', '7200']);
   assert.deepEqual(input('test-model-always'), ['string', "''"]);
+  assert.match(
+    text,
+    /\n {6}test-model-full:\n {8}type: string\n {8}default: \|\n {10}\*\*\/package\.json\n {10}\*\*\/package-lock\.json\n {10}\*\*\/npm-shrinkwrap\.json\n {10}\*\*\/pnpm-lock\.yaml\n {10}\*\*\/yarn\.lock\n {10}\*\*\/go\.mod\n {10}\*\*\/go\.sum\n {10}\*\*\/Cargo\.lock\n/
+  );
   for (const name of [
     'test-model',
     'test-model-sample',
     'test-model-window',
     'test-model-value',
     'test-model-always',
+    'test-model-full',
   ])
     assert.match(readme, new RegExp(`\\| \`${name}\` \\|`), name);
 });
@@ -63,6 +68,7 @@ test('plan picks the tests before it splits them, on pull requests and in the me
   assert.equal(pick.env.SHA, '${{ github.event.pull_request.head.sha || github.sha }}');
   assert.equal(pick.env.OUT, '${{ runner.temp }}/pick');
   assert.equal(pick.env.ALWAYS, '${{ inputs.test-model-always }}');
+  assert.equal(pick.env.FULL, '${{ inputs.test-model-full }}');
   assert.equal(
     pick.env.STRICT,
     undefined,
