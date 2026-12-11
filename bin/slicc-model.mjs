@@ -548,6 +548,7 @@ export function context(env) {
     value: Number(env.VALUE || 7200),
     strict: globs(env.STRICT),
     always: globs(env.ALWAYS),
+    full: globs(env.FULL),
     quiet: globs(env.QUIET),
     glob: env.GLOB || 'test/integration/**/*.test.mjs',
     out: env.OUT || 'model',
@@ -813,10 +814,14 @@ export async function select(env = process.env) {
   let model;
   try {
     pick.changed = changedFiles(env);
-    const selecting = ['select', 'prune'].includes(ctx.mode) && env.EVENT === 'pull_request';
+    const wanted = ['select', 'prune'].includes(ctx.mode) && env.EVENT === 'pull_request';
+    const whole = wanted ? pick.changed.find((file) => matches(file, ctx.full)) : undefined;
+    const selecting = wanted && !whole;
     pick.why = selecting
       ? 'no model yet'
-      : `${env.EVENT === 'pull_request' ? `test-model is ${ctx.mode}` : 'not a pull request'}`;
+      : whole
+        ? `the pull request changes ${whole}, which matches test-model-full`
+        : `${env.EVENT === 'pull_request' ? `test-model is ${ctx.mode}` : 'not a pull request'}`;
     const found = selecting ? await pickModel(client(ctx), ctx, env.SHA) : undefined;
     model = found?.model;
     if (model?.pending && !model.complete) {

@@ -125,6 +125,17 @@ on:
       test-model-always:
         type: string
         default: ''
+      test-model-full:
+        type: string
+        default: |
+          **/package.json
+          **/package-lock.json
+          **/npm-shrinkwrap.json
+          **/pnpm-lock.yaml
+          **/yarn.lock
+          **/go.mod
+          **/go.sum
+          **/Cargo.lock
     secrets:
       AWS_BEARER_TOKEN_BEDROCK:
         required: false
@@ -265,6 +276,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.test-model }}
           GLOB: ${{ inputs.test-glob }}
+          FULL: ${{ inputs.test-model-full }}
           ALWAYS: ${{ inputs.test-model-always }}
           SAMPLE: ${{ inputs.test-model-sample }}
           WINDOW: ${{ inputs.test-model-window }}
