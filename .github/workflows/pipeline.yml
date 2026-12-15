@@ -236,6 +236,7 @@ jobs:
       split: ${{ steps.split.outputs.split }}
       files: ${{ steps.split.outputs.files }}
       flaky: ${{ steps.flaky.outputs.flaky }}
+      chrome: ${{ steps.chrome.outputs.version }}
     permissions:
       contents: read
       actions: read
@@ -251,6 +252,36 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
+
+      - id: chrome
+        if: github.event_name != 'push'
+        env:
+          CHROME: ${{ inputs.chrome }}
+        run: &chrome-version |
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          const { CHROME = '', GITHUB_OUTPUT } = process.env;
+          const full = /^\d+\.\d+\.\d+\.\d+$/;
+          const feed = 'https://googlechromelabs.github.io/chrome-for-testing';
+          let version = '';
+          try {
+            if (full.test(CHROME)) version = CHROME;
+            else if (CHROME && !/^\d+$/.test(CHROME)) throw new Error(`chrome ${JSON.stringify(CHROME)} is neither a full version nor a milestone`);
+            else {
+              const url = `${feed}/${CHROME ? 'latest-versions-per-milestone' : 'last-known-good-versions'}-with-downloads.json`;
+              const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+              if (!response.ok) throw new Error(`GET ${url}: ${response.status}`);
+              const data = await response.json();
+              const found = String((CHROME ? data.milestones?.[CHROME] : data.channels?.Stable)?.version ?? '');
+              if (!full.test(found)) throw new Error(`${url} names no full version for ${CHROME || 'Stable'}`);
+              version = found;
+            }
+            console.log(`chrome: ${CHROME || 'stable'} is Chrome for Testing ${version}`);
+          } catch (error) {
+            console.log(`::warning title=Chrome::${error.message}, so Chrome for Testing is not cached in this run`);
+          }
+          appendFileSync(GITHUB_OUTPUT, `version=${version}\n`);
+          EOF
 
       - id: shards
         env:
@@ -758,6 +789,32 @@ jobs:
         with:
           name: test-pick
           path: ${{ runner.temp }}/pick
+
+      - id: browser
+        if: needs.plan.outputs.chrome != ''
+        env:
+          VERSION: ${{ needs.plan.outputs.chrome }}
+        run: &browser-cache |
+          if [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            case $RUNNER_OS in
+              Linux) root=${XDG_CACHE_HOME:-$HOME/.cache}/slicc-cdp/browsers ;;
+              macOS) root=$HOME/Library/Caches/slicc-cdp/browsers ;;
+              *) exit 0 ;;
+            esac
+            root=${SLICC_BROWSERS_PATH:-$root}
+            {
+              echo "root=$root"
+              echo "path=$root/chrome-$VERSION-*"
+              echo "key=slicc-cdp-chrome-$RUNNER_OS-$RUNNER_ARCH-$VERSION"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: browser-cache
+        if: steps.browser.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.browser.outputs.path }}
+          key: ${{ steps.browser.outputs.key }}
 
       - name: Chrome
         env:
@@ -1356,6 +1413,19 @@ jobs:
         with:
           pattern: ${{ inputs.artifacts }}
           path: ${{ runner.temp }}/review/artifacts
+
+      - id: browser
+        if: needs.plan.outputs.chrome != ''
+        env:
+          VERSION: ${{ needs.plan.outputs.chrome }}
+        run: *browser-cache
+
+      - id: browser-cache
+        if: steps.browser.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.browser.outputs.path }}
+          key: ${{ steps.browser.outputs.key }}
 
       - name: Four browsers
         env:
@@ -2367,3 +2437,48 @@ jobs:
         with:
           path: node_modules/.cache/slicc-harness/cdn
           key: ${{ steps.fill.outputs.key }}
+
+      - id: chrome
+        env:
+          CHROME: ${{ inputs.chrome }}
+        run: *chrome-version
+
+      - id: browser
+        if: steps.chrome.outputs.version != ''
+        env:
+          VERSION: ${{ steps.chrome.outputs.version }}
+        run: *browser-cache
+
+      - id: browser-cache
+        if: steps.browser.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.browser.outputs.path }}
+          key: ${{ steps.browser.outputs.key }}
+          lookup-only: true
+
+      - id: browser-install
+        if: steps.browser.outputs.key != '' && steps.browser-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          CHROME: ${{ inputs.chrome }}
+          VERSION: ${{ steps.chrome.outputs.version }}
+          ROOT: ${{ steps.browser.outputs.root }}
+        run: |
+          npm ci
+          DEPS=
+          if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then DEPS=1; fi
+          npx --yes --package @ai-ecoverse/slicc-cdp slicc-cdp install-browser ${DEPS:+--with-deps} ${CHROME:+--version "$CHROME"}
+          for marker in "$ROOT/chrome-$VERSION-"*/.slicc-cdp-browser.json; do
+            if [ -f "$marker" ]; then
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::warning title=Chrome::install-browser did not install Chrome for Testing $VERSION, so it is not cached"
+
+      - if: steps.browser-install.outputs.ready == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.browser.outputs.path }}
+          key: ${{ steps.browser.outputs.key }}

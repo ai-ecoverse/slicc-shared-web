@@ -24,6 +24,14 @@ export function jobEnv(name) {
   );
 }
 
+const shared = {};
+for (const match of text.matchAll(/^ {8}run: &([\w-]+) \|\n((?:(?: {10}.*)?\n)+)/gm))
+  shared[match[1]] = match[2]
+    .split('\n')
+    .map((line) => line.slice(10))
+    .join('\n')
+    .trimEnd();
+
 const field = (lines, key) => {
   const found = lines.map((line) => new RegExp(`^ {8}${key}: (.+)$`).exec(line)?.[1]).find(Boolean);
   if (found === undefined) return undefined;
@@ -55,7 +63,7 @@ function folded(lines, key) {
 }
 
 export function steps(jobName) {
-  const anchors = {};
+  const anchors = { ...shared };
   return job(jobName)
     .split(/\n(?= {6}- )/)
     .slice(1)
