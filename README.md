@@ -70,7 +70,7 @@ What runs:
 
 - **Lint** on every event. `integration` and `review` fail unless it passed.
 - **Deploy** to the `staging` environment on pull requests, when `deploy` is set. The command writes `url=<staging URL>` to `$GITHUB_OUTPUT`, and the tests and reviewers get it as `STAGING_URL`.
-- **Integration tests** on pull requests and in the merge queue. They run in Chrome for Testing, split across shards by past timings. `integration` passes only when every shard passed and at least one test ran.
+- **Integration tests** on pull requests and in the merge queue. They run in Chrome for Testing, split across shards by past timings. A push to `main` caches each Chrome version, so later runs restore it instead of downloading it. `integration` passes only when every shard passed and at least one test ran.
 - **Windows tests** with `windows-test`, on `windows-latest`, as a PowerShell command. `integration` then requires them too.
 - **Reviews** on pull requests: Claude and Codex, on Amazon Bedrock, review the change against a shared bar (security, data loss, crashes, common-path regressions, behaviour changes without a test). `ci / review` passes when both approve. See [which pull requests get a review](#which-pull-requests-get-a-review).
 - **Release** on a push to `main`: `semantic-release`, after lint. npm trusted publishing names the caller's file (`ci.yml`) as `fledgling.workflow` in `package.json`. With `attest`, the release attests build provenance and attaches the Sigstore bundle to the GitHub release.

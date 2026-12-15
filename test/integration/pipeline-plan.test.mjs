@@ -50,6 +50,7 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
       'bedrock',
       'actions/checkout',
       'actions/setup-node',
+      'chrome',
       'shards',
       'slicc-model',
       'pick',
