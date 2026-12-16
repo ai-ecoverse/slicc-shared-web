@@ -231,7 +231,7 @@ jobs:
     outputs:
       shards: ${{ steps.split.outputs.shards || steps.shards.outputs.shards }}
       total: ${{ steps.split.outputs.total || steps.shards.outputs.total }}
-      review: ${{ steps.unchanged.outputs.sha == '' && steps.review.outputs.review || 'false' }}
+      review: ${{ steps.unchanged.outputs.sha != '' && 'false' || steps.review.outputs.review }}
       skip: ${{ steps.review.outputs.skip }}
       key: ${{ steps.unchanged.outputs.key }}
       approved-sha: ${{ steps.unchanged.outputs.sha }}
