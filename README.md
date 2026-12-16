@@ -182,6 +182,21 @@ The diff-coverage hook runs only the unit tests whose imports reach the staged f
 SLICC_UNIT_ALL=1 git commit
 ```
 
+## How long a test file may be
+
+The pipeline schedules whole test files onto shards, so one long file sets the floor for a run's wall time. `slicc-lint` fails a `test/integration/*.test.mjs` with more lines than `package.json` allows:
+
+```json
+"slicc": {
+  "suiteLines": {
+    "limit": 500,
+    "exceptions": { "chat.test.mjs": 2444 }
+  }
+}
+```
+
+Split a long file along its `describe` groups, with shared fixtures in a helper `.mjs`. `exceptions` is a ratchet for files not split yet: an excepted file may shrink but not grow past its number, and an exception for a file that fits the limit, or no longer exists, fails until it's dropped. Without `suiteLines`, a file may be any length.
+
 ## Integration-test harness
 
 `harness/` drives Chrome over the DevTools protocol from `node --test`, with code coverage for pages and workers. Each test gets its own browser context and leaves `artifacts/<suite>/<test>/` behind, with a screenshot per tab and every target's console. A repo describes what to serve and launches the browser once per test file:

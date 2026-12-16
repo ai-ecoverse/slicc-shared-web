@@ -56,19 +56,82 @@ function check(source, file) {
     );
 }
 
+const counted = (n) => Number.isInteger(n) && n > 0;
+
+function limits(root) {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  } catch {
+    return { limit: null };
+  }
+  const option = pkg?.slicc?.suiteLines;
+  if (option === undefined) return { limit: null };
+  const exceptions = option?.exceptions ?? {};
+  const valid =
+    counted(option?.limit) &&
+    typeof exceptions === 'object' &&
+    !Array.isArray(exceptions) &&
+    Object.entries(exceptions).every(
+      ([name, lines]) => /^[\w.-]+\.test\.mjs$/.test(name) && counted(lines)
+    );
+  if (!valid)
+    return {
+      error: `package.json slicc.suiteLines must be { "limit": <lines>, "exceptions": { "<name>.test.mjs": <lines> } }, not ${JSON.stringify(option)}`,
+    };
+  return { limit: option.limit, exceptions };
+}
+
+const lines = (source) => source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
+
+function measure(sizes, { limit, exceptions }) {
+  const problems = [];
+  for (const [name, n] of sizes) {
+    const file = `${SUITES}/${name}`;
+    const allowed = exceptions[name];
+    if (allowed === undefined) {
+      if (n > limit)
+        problems.push(
+          `${file}: ${n} lines, over the ${limit}-line limit (package.json slicc.suiteLines): a shard runs whole files, so split it along its describe groups into files of at most ${limit} lines, with shared fixtures in a helper .mjs`
+        );
+    } else if (n <= limit)
+      problems.push(
+        `${file}: ${n} lines fits the ${limit}-line limit, so drop its exception from package.json slicc.suiteLines`
+      );
+    else if (n > allowed)
+      problems.push(
+        `${file}: ${n} lines, more than the ${allowed} its exception in package.json slicc.suiteLines allows: an exception only shrinks, so split the file rather than grow it`
+      );
+  }
+  for (const name of Object.keys(exceptions))
+    if (!sizes.has(name))
+      problems.push(
+        `${SUITES}/${name}: package.json slicc.suiteLines excepts a suite that isn't here, so drop its exception`
+      );
+  return problems;
+}
+
 function run(root) {
   const dir = join(root, SUITES);
+  const config = limits(root);
+  if (config.error) return { count: 0, problems: [config.error], missing: false };
   if (!existsSync(dir)) return { count: 0, problems: [], missing: true };
   const files = readdirSync(dir)
     .filter((name) => name.endsWith('.test.mjs'))
     .sort();
-  const problems = files.flatMap((name) =>
-    check(readFileSync(join(dir, name), 'utf8'), `${SUITES}/${name}`)
-  );
-  return { count: files.length, problems, missing: false };
+  const sizes = new Map();
+  const problems = files.flatMap((name) => {
+    const source = readFileSync(join(dir, name), 'utf8');
+    sizes.set(name, lines(source));
+    return check(source, `${SUITES}/${name}`);
+  });
+  if (config.limit === null) return { count: files.length, problems, missing: false };
+  problems.push(...measure(sizes, config));
+  const excepted = Object.keys(config.exceptions).length;
+  return { count: files.length, problems, missing: false, limit: config.limit, excepted };
 }
 
-function report({ count, problems, missing }) {
+function report({ count, problems, missing, limit, excepted }) {
   for (const problem of problems) console.error(`${NAME}: ${problem}`);
   if (problems.length) {
     console.error(`${NAME}: FAIL ${problems.length} problem${problems.length === 1 ? '' : 's'}`);
@@ -78,7 +141,11 @@ function report({ count, problems, missing }) {
     console.log(`${NAME}: PASS 0 suites, no ${SUITES}/ here`);
     return 0;
   }
-  console.log(`${NAME}: PASS ${count} suites register every test before a top-level await`);
+  const fit =
+    limit === undefined
+      ? ''
+      : `, ${count - excepted} within ${limit} lines${excepted ? `, ${excepted} excepted` : ''}`;
+  console.log(`${NAME}: PASS ${count} suites register every test before a top-level await${fit}`);
   return 0;
 }
 
