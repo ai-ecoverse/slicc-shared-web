@@ -13,8 +13,9 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const lint = (cwd) => spawnSync(process.execPath, [bin], { cwd, encoding: 'utf8' });
 
-const tree = (files) => {
+const tree = (files, slicc) => {
   const dir = mkdtempSync(join(scratch, 'tree-'));
+  if (slicc !== undefined) writeFileSync(join(dir, 'package.json'), JSON.stringify({ slicc }));
   if (files) mkdirSync(join(dir, 'test/integration'), { recursive: true });
   for (const [name, body] of Object.entries(files ?? {})) {
     writeFileSync(join(dir, 'test/integration', name), body.join('\n'));
@@ -118,4 +119,79 @@ test('an empty test/integration passes with no suites counted', () => {
     run.stdout,
     'slicc-lint-suites: PASS 0 suites register every test before a top-level await\n'
   );
+});
+
+const suite = (lines) => [
+  "import { test } from 'node:test';",
+  ...Array.from({ length: lines - 1 }, (_, i) => `test('t${i}', () => {});`),
+  '',
+];
+
+test('with slicc.suiteLines, suites within the limit and excepted suites within their allowance pass, and the PASS line counts both', () => {
+  const run = lint(
+    tree(
+      {
+        'short.test.mjs': suite(5),
+        'exact.test.mjs': suite(6),
+        'excepted.test.mjs': suite(9),
+        'shrunk.test.mjs': suite(8),
+      },
+      { suiteLines: { limit: 6, exceptions: { 'excepted.test.mjs': 9, 'shrunk.test.mjs': 12 } } }
+    )
+  );
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.equal(
+    run.stdout,
+    'slicc-lint-suites: PASS 4 suites register every test before a top-level await, 2 within 6 lines, 2 excepted\n'
+  );
+});
+
+test('with slicc.suiteLines, a long suite, a grown or fitting exception and one for a missing suite are each named with what to do, and fail', () => {
+  const unended = suite(7);
+  unended.pop();
+  const run = lint(
+    tree(
+      {
+        'long.test.mjs': suite(7),
+        'unended.test.mjs': unended,
+        'grown.test.mjs': suite(10),
+        'fits.test.mjs': suite(4),
+        'helper.mjs': suite(50),
+      },
+      {
+        suiteLines: {
+          limit: 6,
+          exceptions: { 'grown.test.mjs': 9, 'fits.test.mjs': 9, 'gone.test.mjs': 9 },
+        },
+      }
+    )
+  );
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.equal(run.stdout, '');
+  assert.deepEqual(run.stderr.split('\n'), [
+    'slicc-lint-suites: test/integration/fits.test.mjs: 4 lines fits the 6-line limit, so drop its exception from package.json slicc.suiteLines',
+    'slicc-lint-suites: test/integration/grown.test.mjs: 10 lines, more than the 9 its exception in package.json slicc.suiteLines allows: an exception only shrinks, so split the file rather than grow it',
+    'slicc-lint-suites: test/integration/long.test.mjs: 7 lines, over the 6-line limit (package.json slicc.suiteLines): a shard runs whole files, so split it along its describe groups into files of at most 6 lines, with shared fixtures in a helper .mjs',
+    'slicc-lint-suites: test/integration/unended.test.mjs: 7 lines, over the 6-line limit (package.json slicc.suiteLines): a shard runs whole files, so split it along its describe groups into files of at most 6 lines, with shared fixtures in a helper .mjs',
+    "slicc-lint-suites: test/integration/gone.test.mjs: package.json slicc.suiteLines excepts a suite that isn't here, so drop its exception",
+    'slicc-lint-suites: FAIL 5 problems',
+    '',
+  ]);
+});
+
+test('a slicc.suiteLines that is not a limit with counted exceptions is quoted with the shape it needs, and fails', () => {
+  for (const suiteLines of [
+    500,
+    { limit: 0 },
+    { limit: 500, exceptions: ['a.test.mjs'] },
+    { limit: 500, exceptions: { 'a.test.mjs': '900' } },
+    { limit: 500, exceptions: { '../a.test.mjs': 900 } },
+  ]) {
+    const run = lint(tree({ 'a.test.mjs': suite(3) }, { suiteLines }));
+    assert.equal(run.status, 1, `${JSON.stringify(suiteLines)}: ${run.stdout}${run.stderr}`);
+    assert.equal(
+      run.stderr,
+      `slicc-lint-suites: package.json slicc.suiteLines must be { "limit": <lines>, "exceptions": { "<name>.test.mjs": <lines> } }, not ${JSON.stringify(suiteLines)}\nslicc-lint-suites: FAIL 1 problem\n`
+    );
+  }
 });
