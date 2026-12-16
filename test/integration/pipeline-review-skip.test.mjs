@@ -73,6 +73,7 @@ function gate(env, findings = {}) {
     encoding: 'utf8',
     env: {
       PATH: process.env.PATH,
+      GITHUB_OUTPUT: join(dir, 'output'),
       EVENT: 'pull_request',
       REVIEW: 'true',
       SKIP: '',

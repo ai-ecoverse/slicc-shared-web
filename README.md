@@ -140,6 +140,8 @@ Every pull request does, except:
 - **Probes**, whose branch matches `review-skip-branches` (`probe/**`). `ci / review` fails for them, so a probe can never merge.
 - **Drafts.** `ci / review` fails until the pull request is marked ready, which starts a reviewed run. That needs `ready_for_review` in the caller's `types`, as above.
 
+A push whose diff both reviewers already approved isn't reviewed again, so bringing a pull request up to date costs no review. The diff is the one from the merge base to the head, without `index` lines. The approval holds only for the same pipeline version and the same inputs, and for 30 days. `carry` copies both `review / <agent>` statuses to the new head, and `ci / review` passes once `integration` does. A change on the base branch that leaves the diff as it was isn't reviewed against the pull request. A re-run always reviews, and `review-unchanged: true` reviews every push.
+
 ## Rules every repo follows
 
 - No comments anywhere, and no `.md` files except README.md and AGENTS.md. The one exception is a `# renovate:` line [above a pinned version](#versions-pinned-in-workflow-files).
