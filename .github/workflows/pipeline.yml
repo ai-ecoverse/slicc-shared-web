@@ -566,6 +566,7 @@ jobs:
         run: |
           node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
           import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
           const { GH_TOKEN, BASE, HEAD, PR, REPO_ID, JOB, INPUTS, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo } = process.env;
           const get = async (path, accept = 'application/vnd.github+json') => {
             const res = await fetch(`${api}/${path}`, { headers: { authorization: `Bearer ${GH_TOKEN}`, accept }, signal: AbortSignal.timeout(60000) });
@@ -576,7 +577,9 @@ jobs:
           try {
             const diff = await get(`repos/${repo}/compare/${BASE}...${HEAD}`, 'application/vnd.github.diff');
             const files = diff.split(/^(?=diff --git )/m).map((file) => (/^(Binary files .* differ|GIT binary patch)$/m.test(file) ? file : file.replace(/^index .*\n/gm, '')));
-            const key = `slicc-review-${PR}-${hash(files.join(''), 32)}-${hash([JSON.parse(JOB).workflow_sha, INPUTS].join('\n'), 16)}`;
+            const { workflow_sha, workflow_repository, workflow_file_path } = JSON.parse(JOB);
+            const workflow = workflow_repository === repo ? readFileSync(workflow_file_path, 'utf8') : workflow_sha;
+            const key = `slicc-review-${PR}-${hash(files.join(''), 32)}-${hash([workflow, INPUTS].join('\n'), 16)}`;
             console.log(`key=${key}`);
             const { artifacts } = await get(`repos/${repo}/actions/artifacts?name=${key}&per_page=100`);
             const approval = artifacts.find((artifact) => !artifact.expired && String(artifact.workflow_run?.head_repository_id) === REPO_ID && /^[0-9a-f]{40}$/.test(artifact.workflow_run?.head_sha ?? ''));

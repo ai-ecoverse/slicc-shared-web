@@ -31,7 +31,11 @@ const saves = steps('review').filter((entry) =>
 const BASE = 'b'.repeat(40);
 const HEAD = 'c'.repeat(40);
 const APPROVED = 'a'.repeat(40);
-const job_ = JSON.stringify({ workflow_sha: 'f'.repeat(40) });
+const jobContext = JSON.stringify({
+  workflow_sha: 'f'.repeat(40),
+  workflow_repository: 'o/shared',
+  workflow_file_path: '.github/workflows/pipeline.yml',
+});
 
 async function github(t, routes) {
   const requests = [];
@@ -57,9 +61,13 @@ async function github(t, routes) {
   return { api: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-const run = (script, env) =>
+const run = (script, env, files = {}) =>
   new Promise((resolve) => {
     const dir = scratch();
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(join(dir, path, '..'), { recursive: true });
+      writeFileSync(join(dir, path), content);
+    }
     const output = join(dir, 'output');
     writeFileSync(output, '');
     const child = spawn('bash', ['-eo', 'pipefail', '-c', script], {
@@ -90,22 +98,26 @@ const fileDiff = (name, index, line) =>
 const binary = (index) =>
   `diff --git a/logo.png b/logo.png\nindex ${index} 100644\nBinary files a/logo.png and b/logo.png differ\n`;
 
-async function plan(t, { diff, artifacts = [], status = 200, env = {} }) {
+async function plan(t, { diff, artifacts = [], status = 200, env = {}, files = {} }) {
   const { api, requests } = await github(t, {
     [`GET /repos/o/r/compare/${BASE}...${HEAD}`]: () => [status, diff],
     'GET /repos/o/r/actions/artifacts': () => [200, { artifacts }],
   });
-  const result = await run(unchanged.run, {
-    GITHUB_API_URL: api,
-    GH_TOKEN: 't',
-    BASE,
-    HEAD,
-    PR: '7',
-    REPO_ID: '42',
-    JOB: job_,
-    INPUTS: '{"review-prompt":""}',
-    ...env,
-  });
+  const result = await run(
+    unchanged.run,
+    {
+      GITHUB_API_URL: api,
+      GH_TOKEN: 't',
+      BASE,
+      HEAD,
+      PR: '7',
+      REPO_ID: '42',
+      JOB: jobContext,
+      INPUTS: '{"review-prompt":""}',
+      ...env,
+    },
+    files
+  );
   assert.equal(result.status, 0, result.stderr);
   return { ...result, requests };
 }
@@ -156,7 +168,7 @@ test('the key names the pull request and ignores index lines, except for binary 
   assert.notEqual(image.outputs.key, other.outputs.key);
   const workflow = await plan(t, {
     diff: fileDiff('a.txt', '111..222 100644', 'TWO'),
-    env: { JOB: JSON.stringify({ workflow_sha: 'e'.repeat(40) }) },
+    env: { JOB: jobContext.replace('f'.repeat(40), 'e'.repeat(40)) },
   });
   assert.notEqual(workflow.outputs.key, first.outputs.key);
   const inputs = await plan(t, {
@@ -168,6 +180,28 @@ test('the key names the pull request and ignores index lines, except for binary 
   assert.equal(diffRequest.path, `/repos/o/r/compare/${BASE}...${HEAD}`);
   const lookup = first.requests.find((request) => request.path.endsWith('/artifacts'));
   assert.equal(lookup.query.name, first.outputs.key);
+});
+
+test('a repo calling its own pipeline keys on the workflow file, not on the merge commit that runs it', async (t) => {
+  const local = (sha, content) => ({
+    env: {
+      JOB: JSON.stringify({
+        workflow_sha: sha,
+        workflow_repository: 'o/r',
+        workflow_file_path: '.github/workflows/pipeline.yml',
+      }),
+    },
+    files: { '.github/workflows/pipeline.yml': content },
+  });
+  const diff = fileDiff('a.txt', '111..222 100644', 'TWO');
+  const first = await plan(t, { diff, ...local('1'.repeat(40), 'on: workflow_call\n') });
+  const merged = await plan(t, { diff, ...local('2'.repeat(40), 'on: workflow_call\n') });
+  const changed = await plan(t, { diff, ...local('2'.repeat(40), 'on: [workflow_call]\n') });
+  assert.match(first.outputs.key, /^slicc-review-7-/);
+  assert.equal(merged.outputs.key, first.outputs.key);
+  assert.notEqual(changed.outputs.key, first.outputs.key);
+  const missing = await plan(t, { diff, env: local('1'.repeat(40), '').env });
+  assert.deepEqual(missing.outputs, {});
 });
 
 test('an approval is an unexpired artifact of that name from a run of this repository', async (t) => {
