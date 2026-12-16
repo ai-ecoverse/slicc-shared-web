@@ -35,7 +35,7 @@ test('release runs on ubuntu-latest, windows on windows-latest, the light jobs o
   const all = jobs();
   assert.ok(Object.keys(all).length >= 8, Object.keys(all).join());
   const hosted = { release: 'ubuntu-latest', windows: 'windows-latest' };
-  const lights = ['plan', 'integration', 'flaky', 'context', 'post', 'review'];
+  const lights = ['plan', 'integration', 'flaky', 'context', 'post', 'carry', 'review'];
   for (const [name, lines] of Object.entries(all)) {
     assert.equal(
       value(lines, 'runs-on'),
@@ -51,7 +51,7 @@ test('release runs on ubuntu-latest, windows on windows-latest, the light jobs o
 
 test('the light jobs run no pull request or caller code and need nothing but node, git, curl and jq', () => {
   const all = jobs();
-  for (const name of ['plan', 'integration', 'flaky', 'context', 'post', 'review']) {
+  for (const name of ['plan', 'integration', 'flaky', 'context', 'post', 'carry', 'review']) {
     const body = all[name].join('\n');
     assert.doesNotMatch(
       body,
@@ -253,6 +253,8 @@ function gate(uploaded) {
       encoding: 'utf8',
       env: {
         ...process.env,
+        GITHUB_OUTPUT: `${dir}/output`,
+        APPROVED_SHA: '',
         LINT: 'success',
         EVENT: 'pull_request',
         REVIEW: 'true',

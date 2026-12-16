@@ -101,6 +101,7 @@ function check(env) {
 test('the final gate reads no private output', () => {
   assert.ok(final, 'no gate step reads REVIEW');
   assert.deepEqual(Object.keys(final.env).sort(), [
+    'APPROVED_SHA',
     'BEDROCK',
     'EVENT',
     'FORK',

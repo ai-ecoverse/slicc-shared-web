@@ -66,6 +66,9 @@ on:
       review-skip-branches:
         type: string
         default: probe/**
+      review-unchanged:
+        type: boolean
+        default: false
       renovate-bots:
         type: string
         default: ''
@@ -228,8 +231,10 @@ jobs:
     outputs:
       shards: ${{ steps.split.outputs.shards || steps.shards.outputs.shards }}
       total: ${{ steps.split.outputs.total || steps.shards.outputs.total }}
-      review: ${{ steps.review.outputs.review }}
+      review: ${{ steps.unchanged.outputs.sha == '' && steps.review.outputs.review || 'false' }}
       skip: ${{ steps.review.outputs.skip }}
+      key: ${{ steps.unchanged.outputs.key }}
+      approved-sha: ${{ steps.unchanged.outputs.sha }}
       claude-bots: ${{ steps.bots.outputs.claude }}
       codex-bots: ${{ steps.bots.outputs.codex }}
       bedrock: ${{ steps.bedrock.outputs.bedrock }}
@@ -544,6 +549,44 @@ jobs:
           if (skip) review = false;
           console.log(`review=${review}`);
           if (skip) console.log(`skip=${skip}`);
+          EOF
+
+      - id: unchanged
+        if: steps.review.outputs.review == 'true' && !inputs.review-unchanged && github.run_attempt == 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO_ID: ${{ github.event.repository.id }}
+          JOB: ${{ toJSON(job) }}
+          INPUTS: ${{ toJSON(inputs) }}
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
+          import { createHash } from 'node:crypto';
+          const { GH_TOKEN, BASE, HEAD, PR, REPO_ID, JOB, INPUTS, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo } = process.env;
+          const get = async (path, accept = 'application/vnd.github+json') => {
+            const res = await fetch(`${api}/${path}`, { headers: { authorization: `Bearer ${GH_TOKEN}`, accept }, signal: AbortSignal.timeout(60000) });
+            if (!res.ok) throw new Error(`${path.split('?')[0]}: ${res.status}`);
+            return accept.endsWith('.diff') ? res.text() : res.json();
+          };
+          const hash = (text, length) => createHash('sha256').update(text).digest('hex').slice(0, length);
+          try {
+            const diff = await get(`repos/${repo}/compare/${BASE}...${HEAD}`, 'application/vnd.github.diff');
+            const files = diff.split(/^(?=diff --git )/m).map((file) => (/^(Binary files .* differ|GIT binary patch)$/m.test(file) ? file : file.replace(/^index .*\n/gm, '')));
+            const key = `slicc-review-${PR}-${hash(files.join(''), 32)}-${hash([JSON.parse(JOB).workflow_sha, INPUTS].join('\n'), 16)}`;
+            console.log(`key=${key}`);
+            const { artifacts } = await get(`repos/${repo}/actions/artifacts?name=${key}&per_page=100`);
+            const approval = artifacts.find((artifact) => !artifact.expired && String(artifact.workflow_run?.head_repository_id) === REPO_ID && /^[0-9a-f]{40}$/.test(artifact.workflow_run?.head_sha ?? ''));
+            if (approval) {
+              console.log(`sha=${approval.workflow_run.head_sha}`);
+              console.error(`approved on ${approval.workflow_run.head_sha}, which has the same diff, reviewed the same way, so this push gets no new review`);
+            }
+          } catch (error) {
+            console.error(`::warning title=Review::${error.message}, so this push is reviewed even if both reviewers approved its diff before`);
+          }
           EOF
 
       - id: flaky
@@ -1843,6 +1886,71 @@ jobs:
           process.exit(failed ? 1 : 0);
           EOF
 
+  carry:
+    needs: plan
+    if: needs.plan.outputs.approved-sha != ''
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVED_SHA: ${{ needs.plan.outputs.approved-sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node --input-type=module <<'EOF'
+          const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GH_TOKEN, PR, SHA, APPROVED_SHA, RUN_URL } = process.env;
+          const call = async (method, path, body) => {
+            const res = await fetch(`${api}/${path}`, {
+              method,
+              headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json', 'content-type': 'application/json' },
+              body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
+            return res.json();
+          };
+          const pages = async (path) => {
+            const items = [];
+            for (let page = 1; ; page += 1) {
+              const batch = await call('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+              items.push(...batch);
+              if (batch.length < 100) return items;
+            }
+          };
+          const before = APPROVED_SHA.slice(0, 7);
+          const now = SHA.slice(0, 7);
+          const statuses = await pages(`repos/${repo}/commits/${APPROVED_SHA}/statuses`).catch((error) => {
+            console.log(`::warning title=Review::the statuses of ${before}: ${error.message}`);
+            return [];
+          });
+          const said = await pages(`repos/${repo}/issues/${PR}/comments`);
+          for (const agent of ['claude', 'codex']) {
+            const context = `review / ${agent}`;
+            const earlier = statuses.find((status) => status.context === context);
+            await call('POST', `repos/${repo}/statuses/${SHA}`, {
+              state: 'success',
+              context,
+              description: `approved on ${before}, which has the same diff`,
+              target_url: earlier?.target_url || RUN_URL,
+            });
+            console.log(`${agent}: approved on ${before}, carried to ${now}`);
+            const marker = `<!-- slicc-review:${agent} -->`;
+            const sticky = said.find((comment) => comment.body.startsWith(marker));
+            const header = new RegExp(`^(\\*\\*${agent}: approved\\*\\* on ${before})(?:, and on [0-9a-f]{7} with the same diff)?$`, 'm');
+            if (sticky && header.test(sticky.body))
+              await call('PATCH', `repos/${repo}/issues/comments/${sticky.id}`, { body: sticky.body.replace(header, `$1, and on ${now} with the same diff`) });
+          }
+          EOF
+
   review:
     needs: [plan, lint, integration, reviewer]
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled()
@@ -1862,10 +1970,12 @@ jobs:
           name: findings-codex
           path: findings/findings-codex
 
-      - env:
+      - id: verdict
+        env:
           LINT: ${{ needs.lint.result }}
           EVENT: ${{ github.event_name }}
           REVIEW: ${{ needs.plan.outputs.review }}
+          APPROVED_SHA: ${{ needs.plan.outputs.approved-sha }}
           SKIP: ${{ needs.plan.outputs.skip }}
           PLAN: ${{ needs.plan.result }}
           BEDROCK: ${{ needs.plan.outputs.bedrock }}
@@ -1879,6 +1989,11 @@ jobs:
           if [ "$EVENT" = merge_group ]; then
             echo "merge queue: reviewed on the pull request"
             exit 0
+          fi
+          if [ -n "$APPROVED_SHA" ]; then
+            echo "approved on $APPROVED_SHA, which has the same diff, reviewed the same way: integration $INTEGRATION"
+            test "$INTEGRATION" = success
+            exit
           fi
           if [ "$REVIEW" != true ] && [ "$REVIEW" != false ]; then
             echo "::error title=Review::plan didn't decide whether this pull request gets a review (plan ${PLAN:-no result}), so the change can't merge"
@@ -1907,7 +2022,24 @@ jobs:
             echo "$agent: ${verdict:-no findings}"
             [ "$verdict" = approved ] || failed=1
           done
+          [ "$failed" = 1 ] || echo "approved=true" >> "$GITHUB_OUTPUT"
           exit "$failed"
+
+      - if: steps.verdict.outputs.approved == 'true' && needs.plan.outputs.key != ''
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/approved"
+          echo "$SHA" > "$RUNNER_TEMP/approved/sha"
+
+      - if: steps.verdict.outputs.approved == 'true' && needs.plan.outputs.key != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        continue-on-error: true
+        with:
+          name: ${{ needs.plan.outputs.key }}
+          overwrite: true
+          path: ${{ runner.temp }}/approved/
+          retention-days: 30
 
   release:
     needs: lint

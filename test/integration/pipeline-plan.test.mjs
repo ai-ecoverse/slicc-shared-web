@@ -58,6 +58,7 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
       'split',
       'bots',
       'review',
+      'unchanged',
       'flaky',
     ]
   );
