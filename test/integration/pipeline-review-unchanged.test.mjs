@@ -140,18 +140,20 @@ test('review-unchanged is a boolean input that defaults to false, and plan looks
   assert.doesNotMatch(unchanged.raw, /secrets\./);
   assert.match(
     job('plan'),
-    /\n {6}review: \$\{\{ steps\.unchanged\.outputs\.sha == '' && steps\.review\.outputs\.review \|\| 'false' \}\}\n {6}skip: .*\n {6}key: \$\{\{ steps\.unchanged\.outputs\.key \}\}\n {6}approved-sha: \$\{\{ steps\.unchanged\.outputs\.sha \}\}\n/
+    /\n {6}review: \$\{\{ steps\.unchanged\.outputs\.sha != '' && 'false' \|\| steps\.review\.outputs\.review \}\}\n {6}skip: .*\n {6}key: \$\{\{ steps\.unchanged\.outputs\.key \}\}\n {6}approved-sha: \$\{\{ steps\.unchanged\.outputs\.sha \}\}\n/
   );
 });
 
-test("plan's review output is false only when an approval of the same diff was found", () => {
-  const review = /\n {6}review: (.+)\n/.exec(job('plan'))[1];
-  const decide = (sha, value) =>
-    evaluate(review, {
-      steps: { unchanged: { outputs: { sha } }, review: { outputs: { review: value } } },
-    });
+const planReview = /\n {6}review: (.+)\n/.exec(job('plan'))[1];
+const decide = (sha, value) =>
+  evaluate(planReview, {
+    steps: { unchanged: { outputs: { sha } }, review: { outputs: { review: value } } },
+  });
+
+test("plan's review output is false only when an approval of the same diff was found, and empty when plan never decided", () => {
   assert.equal(decide('', 'true'), 'true');
   assert.equal(decide('', 'false'), 'false');
+  assert.equal(decide('', ''), '');
   assert.equal(decide(APPROVED, 'true'), 'false');
 });
 
@@ -352,6 +354,27 @@ test('the gate passes an approved diff on integration alone, and says approved o
     output: '',
   });
   assert.equal(gate({ REVIEW: 'false' }).output, '');
+});
+
+test("the gate reports that plan didn't decide when plan failed before its review step, and still passes an approved diff", () => {
+  const failed = gate({ REVIEW: decide('', ''), APPROVED_SHA: '', PLAN: 'failure' });
+  assert.equal(failed.status, 1);
+  assert.equal(
+    failed.stdout,
+    "::error title=Review::plan didn't decide whether this pull request gets a review (plan failure), so the change can't merge\n"
+  );
+  const carried = gate({ REVIEW: decide(APPROVED, 'true'), APPROVED_SHA: APPROVED });
+  assert.equal(carried.status, 0);
+  assert.match(carried.stdout, /^approved on a{40}, which has the same diff/);
+  const reviewed = gate({ REVIEW: decide('', 'true') }, { claude: 'approved', codex: 'approved' });
+  assert.deepEqual(reviewed, {
+    status: 0,
+    stdout: 'claude: approved\ncodex: approved\n',
+    output: 'approved=true\n',
+  });
+  const unreviewed = gate({ REVIEW: decide('', 'false') });
+  assert.equal(unreviewed.status, 0);
+  assert.equal(unreviewed.stdout, 'no review for this pull request: integration success\n');
 });
 
 test('the review job stores an approval as an artifact named by the key, without failing the check', () => {
