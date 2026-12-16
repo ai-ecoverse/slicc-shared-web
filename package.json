@@ -77,7 +77,7 @@
     "release": "semantic-release"
   },
   "devDependencies": {
-    "@ai-ecoverse/slicc-browsers": "1.82.0",
+    "@ai-ecoverse/slicc-browsers": "1.82.1",
     "@ai-ecoverse/slicc-cdp": "2.16.8",
     "@biomejs/biome": "2.6.10",
     "lefthook": "2.3.2",
