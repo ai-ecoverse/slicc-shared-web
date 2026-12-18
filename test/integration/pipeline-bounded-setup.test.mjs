@@ -23,18 +23,23 @@ function pairs(name) {
   const found = [];
   for (const [i, step] of all.entries()) {
     if (!bounded(step) || !step.continueOnError) continue;
-    found.push({ first: step, again: all[i + 1] });
+    const checkout = kind(step) === 'checkout';
+    found.push({
+      first: step,
+      stop: checkout ? all[i + 1] : null,
+      again: all[i + (checkout ? 2 : 1)],
+    });
   }
   return { all, found };
 }
 
-test('every checkout and setup-node step in every job is a bounded first attempt followed by its bounded fallback, which runs only when the first did not succeed and may not fail quietly', () => {
+test('every checkout and setup-node step in every job is a bounded first attempt followed by its bounded fallback, which runs only when the first did not succeed and may not fail quietly; before a checkout fallback, the timed-out attempt’s git is killed', () => {
   let counted = 0;
   for (const name of jobs) {
     const { all, found } = pairs(name);
     const uses = all.filter(bounded);
     assert.equal(uses.length, found.length * 2, `${name}: every checkout and setup-node is a pair`);
-    for (const { first, again } of found) {
+    for (const { first, stop, again } of found) {
       const label = `${name} › ${first.id}`;
       assert.ok(first.id, label);
       assert.ok(
@@ -52,6 +57,14 @@ test('every checkout and setup-node step in every job is a bounded first attempt
         `${label}: the first attempt's limit`
       );
       assert.equal(Number(again.timeoutMinutes), 5, `${label}: the fallback's limit`);
+      if (kind(first) === 'checkout') {
+        assert.equal(stop.name, "Stop the timed-out checkout's git", label);
+        assert.equal(stop.if, again.if, `${label}: git is stopped only before a fallback`);
+        assert.equal(stop.continueOnError, false, label);
+        assert.equal(Number(stop.timeoutMinutes), 1, label);
+        assert.match(stop.run, /^pkill -KILL -f '\/git ' \|\| true$/m, label);
+        assert.match(stop.run, /pgrep -f '\/git ' > \/dev\/null \|\| exit 0/, label);
+      }
       counted += 1;
     }
   }
@@ -60,7 +73,12 @@ test('every checkout and setup-node step in every job is a bounded first attempt
 
 test('the fallback runs when the first attempt failed or timed out, not when it succeeded or the job already failed', () => {
   const { found } = pairs('test');
-  for (const { first, again } of found) {
+  for (const { first, stop, again } of found) {
+    for (const step of stop ? [stop] : [])
+      assert.equal(
+        evaluate(step.if, { steps: { [first.id]: { outcome: 'success' } }, failed: false }),
+        false
+      );
     const run = (outcome, failed = false) =>
       evaluate(again.if, { steps: { [first.id]: { outcome } }, failed });
     assert.equal(run('failure'), true);
@@ -77,6 +95,7 @@ test('each checkout and setup-node variant is written once, as a pair of step an
       variants.add(JSON.stringify([step.uses, step.with, step.env, step.continueOnError]));
   const lines = written.match(/^ {8}uses: actions\/(checkout|setup-node)@.*$/gm);
   assert.equal(lines.length, variants.size);
+  assert.equal(written.split('- &stop-git\n').length - 1, 1);
   for (const name of ['checkout', 'checkout-uncredentialed', 'node', 'node-npm']) {
     assert.ok(stepAnchors[name], `&${name}`);
     assert.ok(stepAnchors[`${name}-again`], `&${name}-again`);
@@ -85,7 +104,7 @@ test('each checkout and setup-node variant is written once, as a pair of step an
   }
 });
 
-test('setup-node with the npm cache and every cache restore give up on a stalled download segment after 2 min', () => {
+test('setup-node with the npm cache and every cache restore give up on a stalled download segment after 1 min, before the step’s own limit', () => {
   let counted = 0;
   for (const name of jobs)
     for (const step of steps(name)) {
@@ -95,7 +114,7 @@ test('setup-node with the npm cache and every cache restore give up on a stalled
       if (!restores) continue;
       assert.equal(
         step.env.SEGMENT_DOWNLOAD_TIMEOUT_MINS,
-        '2',
+        '1',
         `${name} › ${step.id ?? step.uses}`
       );
       counted += 1;

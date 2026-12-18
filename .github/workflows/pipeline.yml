@@ -223,6 +223,16 @@ jobs:
         timeout-minutes: 1
         continue-on-error: true
 
+      - &stop-git
+        name: Stop the timed-out checkout's git
+        if: steps.checkout.outcome != 'success'
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          pkill -KILL -f '/git ' || true
+          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          exit 1
+
       - &checkout-again
         if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -235,7 +245,7 @@ jobs:
           node-version: ${{ inputs.node-version }}
           cache: npm
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 2
         continue-on-error: true
 
@@ -246,7 +256,7 @@ jobs:
           node-version: ${{ inputs.node-version }}
           cache: npm
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 5
 
       - run: npm ci
@@ -284,6 +294,8 @@ jobs:
         run: echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"
 
       - *checkout
+
+      - *stop-git
 
       - *checkout-again
 
@@ -717,6 +729,8 @@ jobs:
     steps:
       - *checkout
 
+      - *stop-git
+
       - *checkout-again
 
       - *node-npm
@@ -872,6 +886,8 @@ jobs:
     steps:
       - *checkout
 
+      - *stop-git
+
       - *checkout-again
 
       - *node-npm
@@ -891,7 +907,7 @@ jobs:
           key: ${{ steps.downloads.outputs.key }}
           restore-keys: slicc-harness-cdn-${{ runner.os }}-
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - if: inputs.artifacts != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -932,7 +948,7 @@ jobs:
           path: ${{ steps.browser.outputs.path }}
           key: ${{ steps.browser.outputs.key }}
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - name: Chrome
         env:
@@ -1190,6 +1206,8 @@ jobs:
         timeout-minutes: 1
         continue-on-error: true
 
+      - *stop-git
+
       - &checkout-uncredentialed-again
         if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1408,6 +1426,8 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
 
+      - *stop-git
+
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1520,6 +1540,8 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
 
+      - *stop-git
+
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1535,6 +1557,15 @@ jobs:
           persist-credentials: false
         timeout-minutes: 1
         continue-on-error: true
+
+      - name: Stop the timed-out checkout's git
+        if: steps.checkout-base.outcome != 'success'
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          pkill -KILL -f '/git ' || true
+          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          exit 1
 
       - if: steps.checkout-base.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1586,7 +1617,7 @@ jobs:
           path: ${{ steps.browser.outputs.path }}
           key: ${{ steps.browser.outputs.key }}
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - name: Four browsers
         env:
@@ -2182,6 +2213,8 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
 
+      - *stop-git
+
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -2194,7 +2227,7 @@ jobs:
           node-version: ${{ inputs.release-node-version }}
           cache: npm
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 2
         continue-on-error: true
 
@@ -2204,7 +2237,7 @@ jobs:
           node-version: ${{ inputs.release-node-version }}
           cache: npm
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 5
 
       - run: npm ci
@@ -2552,6 +2585,8 @@ jobs:
     steps:
       - *checkout
 
+      - *stop-git
+
       - *checkout-again
 
       - *node
@@ -2595,6 +2630,8 @@ jobs:
     steps:
       - *checkout-uncredentialed
 
+      - *stop-git
+
       - *checkout-uncredentialed-again
 
       - id: key
@@ -2636,7 +2673,7 @@ jobs:
           key: ${{ steps.key.outputs.key }}
           restore-keys: slicc-harness-cdn-${{ runner.os }}-
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - id: fill
         env:
@@ -2734,7 +2771,7 @@ jobs:
           key: ${{ steps.browser.outputs.key }}
           lookup-only: true
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - id: browser-install
         if: steps.browser.outputs.key != '' && steps.browser-cache.outputs.cache-hit != 'true'
