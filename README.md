@@ -118,6 +118,7 @@ The inputs people set most:
 | `test-glob` | `test/integration/**/*.test.mjs` | the files to split into shards |
 | `shards` | `4` | or set `shard-target-minutes` to size them by time |
 | `test-concurrency` | `1` | the `--test-concurrency` your `test` command passes, so the split plans each shard's wall time with that many files at a time, in the order Node sorts them |
+| `test-solo` | none | globs, one per line, of files your `test` command runs alone after the others (for example in a second `node --test` at concurrency 1), so the split adds their whole time to their shard |
 | `windows-test` | none | a `pwsh` command that `integration` then requires |
 | `test-secrets`, `deploy-secrets`, `release-secrets` | none | names for the numbered secrets |
 | `review-prompt` | none | added to the reviewers' shared prompt |

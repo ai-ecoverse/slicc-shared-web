@@ -682,3 +682,52 @@ test('test-concurrency is an opt-in number input that reaches the split', () => 
     /MAX: \$\{\{ inputs\.max-shards \}\}\n {10}CONCURRENCY: \$\{\{ inputs\.test-concurrency \}\}\n/
   );
 });
+
+test('with test-solo, a file matching it runs after the shard’s others, so it adds its whole time to the shard’s wall time and goes where that is least', () => {
+  const { shards, stderr } = split(
+    sixFiles(),
+    2,
+    undefined,
+    { CONCURRENCY: '2', SOLO: 'test/integration/f.test.mjs\n' },
+    six
+  );
+  assert.deepEqual(shards, [
+    ['f', 'e'],
+    ['a', 'b', 'c', 'd'],
+  ]);
+  assert.match(
+    stderr,
+    /shard 0: 2 files, ~30 s, ~30 s of wall time at 2 files at a time in Node's order, its test-solo files after them\nshard 1: 4 files, ~40 s, ~20 s of wall time at 2 files at a time in Node's order, its test-solo files after them\n/
+  );
+  const without = split(sixFiles(), 2, undefined, { CONCURRENCY: '2' }, six);
+  assert.deepEqual(without.shards, [
+    ['f', 'c'],
+    ['a', 'b', 'd', 'e'],
+  ]);
+});
+
+test('with test-solo, shard-target-minutes counts a solo file’s whole time, not its share of the slots', () => {
+  const extra = { TARGET: '0.4', CONCURRENCY: '2' };
+  const shared = split(sixFiles(), 7, undefined, extra, six);
+  assert.equal(shared.total, 2);
+  const solo = split(
+    sixFiles(),
+    7,
+    undefined,
+    { ...extra, SOLO: 'test/integration/[ef].test.mjs' },
+    six
+  );
+  assert.equal(solo.total, 3);
+  assert.match(
+    solo.stderr,
+    /shard-target-minutes 0\.4: ~70 s of tests at each file's median, 2 files at a time, 2 alone after the rest, so 3 shards\n/
+  );
+});
+
+test('test-solo is an opt-in string input that reaches the split', () => {
+  assert.match(text, /\n {6}test-solo:\n {8}type: string\n {8}default: ''\n/);
+  assert.match(
+    job('plan'),
+    /CONCURRENCY: \$\{\{ inputs\.test-concurrency \}\}\n {10}SOLO: \$\{\{ inputs\.test-solo \}\}\n/
+  );
+});
