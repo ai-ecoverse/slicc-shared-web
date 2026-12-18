@@ -21,8 +21,10 @@ jobs:
           sudo modprobe ifb numifbs=1
           sudo ip link set ifb0 up
           dev=$(ip route show default | awk '{print $5; exit}')
-          sudo tc qdisc add dev "$dev" handle ffff: ingress
-          sudo tc filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev ifb0
+          sudo tc qdisc show dev "$dev"
+          sudo tc qdisc add dev "$dev" clsact 2>/dev/null || true
+          sudo tc filter show dev "$dev" ingress
+          sudo tc filter add dev "$dev" ingress protocol all prio 1 matchall action mirred egress redirect dev ifb0
           sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
           echo "dev=$dev" >> "$GITHUB_ENV"
 
@@ -37,7 +39,7 @@ jobs:
         env:
           OUTCOME: ${{ steps.checkout.outcome }}
         run: |
-          sudo tc qdisc del dev "$dev" ingress
+          sudo tc filter del dev "$dev" ingress prio 1
           echo "first attempt: $OUTCOME"
           test "$OUTCOME" != success
           find .git -maxdepth 1 2>/dev/null | sort | sed 's/^/top: /'
@@ -77,8 +79,10 @@ jobs:
           sudo modprobe ifb numifbs=1
           sudo ip link set ifb0 up
           dev=$(ip route show default | awk '{print $5; exit}')
-          sudo tc qdisc add dev "$dev" handle ffff: ingress
-          sudo tc filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev ifb0
+          sudo tc qdisc show dev "$dev"
+          sudo tc qdisc add dev "$dev" clsact 2>/dev/null || true
+          sudo tc filter show dev "$dev" ingress
+          sudo tc filter add dev "$dev" ingress protocol all prio 1 matchall action mirred egress redirect dev ifb0
           sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
           echo "dev=$dev" >> "$GITHUB_ENV"
 
@@ -96,7 +100,7 @@ jobs:
         env:
           OUTCOME: ${{ steps.node.outcome }}
         run: |
-          sudo tc qdisc del dev "$dev" ingress
+          sudo tc filter del dev "$dev" ingress prio 1
           echo "first attempt: $OUTCOME"
           test "$OUTCOME" != success
 
