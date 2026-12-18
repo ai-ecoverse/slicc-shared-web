@@ -228,9 +228,12 @@ jobs:
         if: steps.checkout.outcome != 'success'
         shell: bash
         timeout-minutes: 1
+        env:
+          ROOT: ${{ github.workspace }}
         run: |
-          pkill -KILL -f '/git ' || true
-          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          left() { for pid in $(pgrep -f '/git '); do case "$(readlink "/proc/$pid/cwd" 2> /dev/null)" in "$ROOT" | "$ROOT"/*) printf '%s\n' "$pid" ;; esac; done; }
+          left | xargs -r kill -KILL 2> /dev/null || true
+          for _ in $(seq 50); do [ -z "$(left)" ] && exit 0; sleep 0.1; done
           exit 1
 
       - &checkout-again
@@ -1562,9 +1565,12 @@ jobs:
         if: steps.checkout-base.outcome != 'success'
         shell: bash
         timeout-minutes: 1
+        env:
+          ROOT: ${{ github.workspace }}/base
         run: |
-          pkill -KILL -f '/git ' || true
-          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          left() { for pid in $(pgrep -f '/git '); do case "$(readlink "/proc/$pid/cwd" 2> /dev/null)" in "$ROOT" | "$ROOT"/*) printf '%s\n' "$pid" ;; esac; done; }
+          left | xargs -r kill -KILL 2> /dev/null || true
+          for _ in $(seq 50); do [ -z "$(left)" ] && exit 0; sleep 0.1; done
           exit 1
 
       - if: steps.checkout-base.outcome != 'success'

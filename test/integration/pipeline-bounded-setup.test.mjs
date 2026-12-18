@@ -62,8 +62,16 @@ test('every checkout and setup-node step in every job is a bounded first attempt
         assert.equal(stop.if, again.if, `${label}: git is stopped only before a fallback`);
         assert.equal(stop.continueOnError, false, label);
         assert.equal(Number(stop.timeoutMinutes), 1, label);
-        assert.match(stop.run, /^pkill -KILL -f '\/git ' \|\| true$/m, label);
-        assert.match(stop.run, /pgrep -f '\/git ' > \/dev\/null \|\| exit 0/, label);
+        assert.match(stop.run, /readlink "\/proc\/\$pid\/cwd"/, label);
+        assert.match(stop.run, /^left \| xargs -r kill -KILL 2> \/dev\/null \|\| true$/m, label);
+        assert.match(stop.run, /\[ -z "\$\(left\)" \] && exit 0/, label);
+        assert.equal(
+          stop.env.ROOT,
+          first.with.path
+            ? `\${{ github.workspace }}/${first.with.path}`
+            : '${{ github.workspace }}',
+          `${label}: only git working in this checkout's path is stopped`
+        );
       }
       counted += 1;
     }
