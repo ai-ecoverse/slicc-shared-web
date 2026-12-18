@@ -18,8 +18,7 @@ jobs:
     steps:
       - name: Throttle every download to 20 kbit/s
         run: |
-          sudo modprobe ifb
-          sudo ip link add ifb0 type ifb
+          sudo modprobe ifb numifbs=1
           sudo ip link set ifb0 up
           dev=$(ip route show default | awk '{print $5; exit}')
           sudo tc qdisc add dev "$dev" handle ffff: ingress
@@ -75,8 +74,7 @@ jobs:
 
       - name: Throttle every download to 20 kbit/s
         run: |
-          sudo modprobe ifb
-          sudo ip link add ifb0 type ifb
+          sudo modprobe ifb numifbs=1
           sudo ip link set ifb0 up
           dev=$(ip route show default | awk '{print $5; exit}')
           sudo tc qdisc add dev "$dev" handle ffff: ingress
