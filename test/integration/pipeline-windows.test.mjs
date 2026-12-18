@@ -4,16 +4,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { job } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const text = readFileSync(`${root}/.github/workflows/pipeline.yml`, 'utf8');
-
-function job(name) {
-  const start = text.indexOf(`\n  ${name}:\n`);
-  assert.ok(start > 0, name);
-  const next = text.slice(start + 1).search(/\n {2}[a-z-]+:\n/);
-  return text.slice(start, next < 0 ? undefined : start + 1 + next);
-}
 
 const windowsResult =
   /\n {10}WINDOWS: \$\{\{ inputs\.windows-test != '' && needs\.windows\.result \|\| 'off' \}\}\n/;

@@ -48,7 +48,9 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
     plan.map((step) => step.id ?? step.uses?.replace(/@.*/, '') ?? step.name),
     [
       'bedrock',
+      'checkout',
       'actions/checkout',
+      'node',
       'actions/setup-node',
       'chrome',
       'shards',
@@ -65,7 +67,14 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
   assert.doesNotMatch(job('plan'), /npm (ci|install|run|test)|cache: npm|inputs\.(lint|test) \}\}/);
   assert.deepEqual(
     steps('lint').map((step) => step.name ?? step.uses?.replace(/@.*/, '') ?? step.run),
-    ['actions/checkout', 'actions/setup-node', 'npm ci', 'Lint']
+    [
+      'actions/checkout',
+      'actions/checkout',
+      'actions/setup-node',
+      'actions/setup-node',
+      'npm ci',
+      'Lint',
+    ]
   );
 });
 

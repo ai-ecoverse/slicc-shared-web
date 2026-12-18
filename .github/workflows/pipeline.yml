@@ -217,12 +217,37 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 1
+        continue-on-error: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - &checkout-again
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
+
+      - &node-npm
+        id: node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 2
+        continue-on-error: true
+
+      - &node-npm-again
+        if: steps.node.outcome != 'success'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 5
 
       - run: npm ci
 
@@ -258,11 +283,24 @@ jobs:
           BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK != '' }}
         run: echo "bedrock=$BEDROCK" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *checkout
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - *checkout-again
+
+      - &node
+        id: node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
+        timeout-minutes: 2
+        continue-on-error: true
+
+      - &node-again
+        if: steps.node.outcome != 'success'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ inputs.node-version }}
+        timeout-minutes: 5
 
       - id: chrome
         if: github.event_name != 'push'
@@ -677,12 +715,13 @@ jobs:
     outputs:
       url: ${{ steps.deploy.outputs.url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *checkout
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: npm
+      - *checkout-again
+
+      - *node-npm
+
+      - *node-npm-again
 
       - run: npm ci
 
@@ -831,12 +870,13 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *checkout
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: npm
+      - *checkout-again
+
+      - *node-npm
+
+      - *node-npm-again
 
       - id: downloads
         env:
@@ -850,6 +890,8 @@ jobs:
           path: node_modules/.cache/slicc-harness/cdn
           key: ${{ steps.downloads.outputs.key }}
           restore-keys: slicc-harness-cdn-${{ runner.os }}-
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
       - if: inputs.artifacts != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -889,6 +931,8 @@ jobs:
         with:
           path: ${{ steps.browser.outputs.path }}
           key: ${{ steps.browser.outputs.key }}
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
       - name: Chrome
         env:
@@ -1138,14 +1182,24 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &checkout-uncredentialed
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+        timeout-minutes: 1
+        continue-on-error: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - &checkout-uncredentialed-again
+        if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          node-version: ${{ inputs.node-version }}
-          cache: npm
+          persist-credentials: false
+        timeout-minutes: 5
+
+      - *node-npm
+
+      - *node-npm-again
 
       - run: npm ci
 
@@ -1185,9 +1239,9 @@ jobs:
             junit/pick/pick.json
           if-no-files-found: ignore
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *node
+
+      - *node-again
 
       - name: slicc-flaky
         if: inputs.flaky-retry > 0
@@ -1313,9 +1367,9 @@ jobs:
           pattern: junit-*
           path: junit
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *node
+
+      - *node-again
 
       - name: slicc-flaky
         if: inputs.flaky-retry > 0
@@ -1346,14 +1400,24 @@ jobs:
       issues: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+        timeout-minutes: 2
+        continue-on-error: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          node-version: ${{ inputs.node-version }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+        timeout-minutes: 5
+
+      - *node
+
+      - *node-again
 
       - name: The pull request, from git and the event
         env:
@@ -1448,20 +1512,41 @@ jobs:
       # renovate: datasource=npm depName=@openai/codex
       CODEX_VERSION: 0.177.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
+        timeout-minutes: 2
+        continue-on-error: true
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+        timeout-minutes: 5
+
+      - id: checkout-base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
           persist-credentials: false
+        timeout-minutes: 1
+        continue-on-error: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - if: steps.checkout-base.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          node-version: ${{ inputs.node-version }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+        timeout-minutes: 5
+
+      - *node
+
+      - *node-again
 
       - run: |
           npm ci
@@ -1500,6 +1585,8 @@ jobs:
         with:
           path: ${{ steps.browser.outputs.path }}
           key: ${{ steps.browser.outputs.key }}
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
       - name: Four browsers
         env:
@@ -1787,9 +1874,9 @@ jobs:
           name: findings-codex
           path: findings/findings-codex
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *node
+
+      - *node-again
 
       - name: Screenshots to R2
         id: r2
@@ -1927,9 +2014,9 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *node
+
+      - *node-again
 
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -2088,14 +2175,37 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+        timeout-minutes: 2
+        continue-on-error: true
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+        timeout-minutes: 5
+
+      - id: node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.release-node-version }}
           cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 2
+        continue-on-error: true
+
+      - if: steps.node.outcome != 'success'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ inputs.release-node-version }}
+          cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 5
 
       - run: npm ci
 
@@ -2440,11 +2550,13 @@ jobs:
       pull-requests: write
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *checkout
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *checkout-again
+
+      - *node
+
+      - *node-again
 
       - name: slicc-model
         env:
@@ -2481,9 +2593,9 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
+      - *checkout-uncredentialed
+
+      - *checkout-uncredentialed-again
 
       - id: key
         env:
@@ -2513,9 +2625,9 @@ jobs:
           if_no_artifact_found: ignore
           path: ${{ runner.temp }}/junit-download
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: ${{ inputs.node-version }}
+      - *node
+
+      - *node-again
 
       - id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -2523,6 +2635,8 @@ jobs:
           path: node_modules/.cache/slicc-harness/cdn
           key: ${{ steps.key.outputs.key }}
           restore-keys: slicc-harness-cdn-${{ runner.os }}-
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
       - id: fill
         env:
@@ -2619,6 +2733,8 @@ jobs:
           path: ${{ steps.browser.outputs.path }}
           key: ${{ steps.browser.outputs.key }}
           lookup-only: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
       - id: browser-install
         if: steps.browser.outputs.key != '' && steps.browser-cache.outputs.cache-hit != 'true'
