@@ -113,6 +113,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [slow, stall]
+        version: ['>=26.13.0 <27', '26.13.0']
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -130,7 +131,7 @@ jobs:
       - id: node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: '>=26.13.0 <27'
+          node-version: ${{ matrix.version }}
           cache: npm
         env:
           https_proxy: http://127.0.0.1:8888
@@ -144,14 +145,15 @@ jobs:
         run: |
           echo "first attempt: $OUTCOME"
           sed 's/^/proxy: /' "$RUNNER_TEMP/proxy.log"
-          find "$RUNNER_TOOL_CACHE/node" -maxdepth 3 2> /dev/null | sed 's/^/toolcache: /'
+          find "$RUNNER_TOOL_CACHE/node" -maxdepth 2 2> /dev/null | sed 's/^/toolcache: /'
+          find "$RUNNER_TEMP" -maxdepth 2 -type f -size +1k -newer "$RUNNER_TEMP/proxy.py" -exec ls -l {} + 2> /dev/null | sed 's/^/partial: /'
           find "$RUNNER_TEMP" -maxdepth 2 -newer "$RUNNER_TEMP/proxy.py" ! -name proxy.log 2> /dev/null | sed 's/^/temp: /'
           test "$OUTCOME" != success
 
       - if: steps.node.outcome != 'success'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: '>=26.13.0 <27'
+          node-version: ${{ matrix.version }}
           cache: npm
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
