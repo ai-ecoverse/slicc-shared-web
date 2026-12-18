@@ -1,0 +1,117 @@
+name: Probe killed checkout
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checkout:
+    strategy:
+      fail-fast: false
+      matrix:
+        depth: [1, 0]
+        attempt: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Throttle every download to 20 kbit/s
+        run: |
+          sudo modprobe ifb
+          sudo ip link add ifb0 type ifb
+          sudo ip link set ifb0 up
+          dev=$(ip route show default | awk '{print $5; exit}')
+          sudo tc qdisc add dev "$dev" handle ffff: ingress
+          sudo tc filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev ifb0
+          sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
+          echo "dev=$dev" >> "$GITHUB_ENV"
+
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ matrix.depth }}
+        timeout-minutes: 1
+        continue-on-error: true
+
+      - name: What the killed checkout left
+        env:
+          OUTCOME: ${{ steps.checkout.outcome }}
+        run: |
+          sudo tc qdisc del dev "$dev" ingress
+          echo "first attempt: $OUTCOME"
+          test "$OUTCOME" != success
+          find .git -maxdepth 1 2>/dev/null | sort | sed 's/^/top: /'
+          find .git -name '*.lock' -o -name 'tmp_pack_*' -o -name '*.keep' -o -name 'shallow*' 2>/dev/null | sed 's/^/left: /'
+          pgrep -a -f 'git (fetch|index-pack|remote-https)' | sed 's/^/still running: /' || true
+
+      - if: steps.checkout.outcome != 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ matrix.depth }}
+        timeout-minutes: 5
+
+      - name: The fallback checked out the commit
+        env:
+          WANT: ${{ github.sha }}
+          DEPTH: ${{ matrix.depth }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$WANT"
+          test -z "$(git status --porcelain)"
+          if [ "$DEPTH" = 0 ]; then test "$(git rev-parse --is-shallow-repository)" = false; fi
+          find .git -name '*.lock' | sed 's/^/lock after fallback: /'
+          test -z "$(find .git -name '*.lock')"
+          git log --oneline -1
+
+  setup-node:
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Throttle every download to 20 kbit/s
+        run: |
+          sudo modprobe ifb
+          sudo ip link add ifb0 type ifb
+          sudo ip link set ifb0 up
+          dev=$(ip route show default | awk '{print $5; exit}')
+          sudo tc qdisc add dev "$dev" handle ffff: ingress
+          sudo tc filter add dev "$dev" parent ffff: protocol all u32 match u32 0 0 action mirred egress redirect dev ifb0
+          sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
+          echo "dev=$dev" >> "$GITHUB_ENV"
+
+      - id: node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '>=26.13.0 <27'
+          cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 2
+        continue-on-error: true
+
+      - name: Unthrottle
+        env:
+          OUTCOME: ${{ steps.node.outcome }}
+        run: |
+          sudo tc qdisc del dev "$dev" ingress
+          echo "first attempt: $OUTCOME"
+          test "$OUTCOME" != success
+
+      - if: steps.node.outcome != 'success'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '>=26.13.0 <27'
+          cache: npm
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        timeout-minutes: 5
+
+      - run: |
+          node --version
+          node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major === 26 && minor >= 13 ? 0 : 1)'
+          npm ci
