@@ -69,6 +69,9 @@ jobs:
         run: |
           printf '%s' "$PROXY" > "$RUNNER_TEMP/proxy.py"
           nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 "$HOSTS" > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          mkdir "$RUNNER_TEMP/decoy"
+          /usr/bin/git init -q "$RUNNER_TEMP/decoy"
+          (cd "$RUNNER_TEMP/decoy" && nohup /usr/bin/git cat-file --batch < <(sleep 900) > /dev/null 2>&1 & echo $! > "$RUNNER_TEMP/decoy.pid")
           for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/8888) 2> /dev/null && exit 0; sleep 0.1; done
           exit 1
 
@@ -96,15 +99,22 @@ jobs:
         if: steps.checkout.outcome != 'success'
         shell: bash
         timeout-minutes: 1
+        env:
+          ROOT: ${{ github.workspace }}
         run: |
-          pkill -KILL -f '/git ' || true
-          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          left() { for pid in $(pgrep -f '/git '); do case "$(readlink "/proc/$pid/cwd" 2> /dev/null)" in "$ROOT" | "$ROOT"/*) printf '%s\n' "$pid" ;; esac; done; }
+          left | xargs -r kill -KILL 2> /dev/null || true
+          for _ in $(seq 50); do [ -z "$(left)" ] && exit 0; sleep 0.1; done
           exit 1
 
-      - name: Nothing of the timed-out checkout still runs
+      - name: Nothing of the timed-out checkout still runs, and the earlier step's git does
+        env:
+          ROOT: ${{ github.workspace }}
         run: |
-          pgrep -a -f '/git ' | sed 's/^/still running: /' || true
-          test -z "$(pgrep -f '/git ')"
+          pgrep -a -f '/git ' | sed 's/^/running: /' || true
+          for pid in $(pgrep -f '/git '); do readlink "/proc/$pid/cwd" | sed "s/^/$pid cwd: /"; done
+          kill -0 "$(cat "$RUNNER_TEMP/decoy.pid")"
+          for pid in $(pgrep -f '/git '); do case "$(readlink "/proc/$pid/cwd")" in "$ROOT" | "$ROOT"/*) exit 1 ;; esac; done
 
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
