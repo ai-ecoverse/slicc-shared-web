@@ -6,32 +6,75 @@ on:
 permissions:
   contents: read
 
+env:
+  PROXY: |
+    import socket, sys, threading, time
+    mode, rate = sys.argv[1], int(sys.argv[2])
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(('127.0.0.1', 8888))
+    server.listen(64)
+    def pipe(source, target, slow):
+        try:
+            while True:
+                data = source.recv(1024 if slow else 65536)
+                if not data:
+                    break
+                target.sendall(data)
+                if slow:
+                    time.sleep(1024 / rate)
+        except OSError:
+            pass
+        finally:
+            source.close()
+            target.close()
+    def handle(client):
+        request = b''
+        while b'\r\n\r\n' not in request:
+            data = client.recv(4096)
+            if not data:
+                return
+            request += data
+        host, port = request.split()[1].decode().split(':')
+        print(f'{time.strftime("%H:%M:%S")} CONNECT {host}:{port}', flush=True)
+        if mode == 'stall':
+            client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            time.sleep(3600)
+            return
+        upstream = socket.create_connection((host, int(port)))
+        client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+        threading.Thread(target=pipe, args=(client, upstream, False), daemon=True).start()
+        pipe(upstream, client, True)
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=handle, args=(client,), daemon=True).start()
+
 jobs:
   checkout:
     strategy:
       fail-fast: false
       matrix:
         depth: [1, 0]
-        attempt: [1, 2, 3]
+        mode: [slow, stall]
+        attempt: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Throttle every download to 20 kbit/s
+      - name: A local proxy that relays 2 KB/s, or stalls every connection after CONNECT
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
-          sudo modprobe ifb numifbs=1
-          sudo ip link set ifb0 up
-          dev=$(ip route show default | awk '{print $5; exit}')
-          sudo tc qdisc show dev "$dev"
-          sudo tc qdisc add dev "$dev" clsact 2>/dev/null || true
-          sudo tc filter show dev "$dev" ingress
-          sudo tc filter add dev "$dev" ingress protocol all prio 1 matchall action mirred egress redirect dev ifb0
-          sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
-          echo "dev=$dev" >> "$GITHUB_ENV"
+          printf '%s' "$PROXY" > "$RUNNER_TEMP/proxy.py"
+          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/8888) 2> /dev/null && exit 0; sleep 0.1; done
+          exit 1
 
       - id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: ${{ matrix.depth }}
+        env:
+          https_proxy: http://127.0.0.1:8888
         timeout-minutes: 1
         continue-on-error: true
 
@@ -39,12 +82,12 @@ jobs:
         env:
           OUTCOME: ${{ steps.checkout.outcome }}
         run: |
-          sudo tc filter del dev "$dev" ingress prio 1
           echo "first attempt: $OUTCOME"
-          test "$OUTCOME" != success
-          find .git -maxdepth 1 2>/dev/null | sort | sed 's/^/top: /'
-          find .git -name '*.lock' -o -name 'tmp_pack_*' -o -name '*.keep' -o -name 'shallow*' 2>/dev/null | sed 's/^/left: /'
+          sed 's/^/proxy: /' "$RUNNER_TEMP/proxy.log"
+          find .git -maxdepth 1 2> /dev/null | sort | sed 's/^/top: /'
+          find .git \( -name '*.lock' -o -name 'tmp_*' -o -name '*.keep' -o -name 'shallow*' -o -name '*.pack' \) -exec ls -l {} + 2> /dev/null | sed 's/^/left: /'
           pgrep -a -f 'git (fetch|index-pack|remote-https)' | sed 's/^/still running: /' || true
+          test "$OUTCOME" != success
 
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -60,31 +103,29 @@ jobs:
           test "$(git rev-parse HEAD)" = "$WANT"
           test -z "$(git status --porcelain)"
           if [ "$DEPTH" = 0 ]; then test "$(git rev-parse --is-shallow-repository)" = false; fi
-          find .git -name '*.lock' | sed 's/^/lock after fallback: /'
+          find .git \( -name '*.lock' -o -name 'tmp_*' \) | sed 's/^/after fallback: /'
           test -z "$(find .git -name '*.lock')"
+          git fsck --connectivity-only 2>&1 | tail -3
           git log --oneline -1
 
   setup-node:
     strategy:
       fail-fast: false
       matrix:
-        attempt: [1, 2]
+        mode: [slow, stall]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Throttle every download to 20 kbit/s
+      - name: A local proxy that relays 2 KB/s, or stalls every connection after CONNECT
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
-          sudo modprobe ifb numifbs=1
-          sudo ip link set ifb0 up
-          dev=$(ip route show default | awk '{print $5; exit}')
-          sudo tc qdisc show dev "$dev"
-          sudo tc qdisc add dev "$dev" clsact 2>/dev/null || true
-          sudo tc filter show dev "$dev" ingress
-          sudo tc filter add dev "$dev" ingress protocol all prio 1 matchall action mirred egress redirect dev ifb0
-          sudo tc qdisc add dev ifb0 root tbf rate 20kbit burst 16kbit latency 2000ms
-          echo "dev=$dev" >> "$GITHUB_ENV"
+          printf '%s' "$PROXY" > "$RUNNER_TEMP/proxy.py"
+          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/8888) 2> /dev/null && exit 0; sleep 0.1; done
+          exit 1
 
       - id: node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -92,16 +133,19 @@ jobs:
           node-version: '>=26.13.0 <27'
           cache: npm
         env:
+          https_proxy: http://127.0.0.1:8888
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
         timeout-minutes: 2
         continue-on-error: true
 
-      - name: Unthrottle
+      - name: What the killed setup-node left
         env:
           OUTCOME: ${{ steps.node.outcome }}
         run: |
-          sudo tc filter del dev "$dev" ingress prio 1
           echo "first attempt: $OUTCOME"
+          sed 's/^/proxy: /' "$RUNNER_TEMP/proxy.log"
+          find "$RUNNER_TOOL_CACHE/node" -maxdepth 3 2> /dev/null | sed 's/^/toolcache: /'
+          find "$RUNNER_TEMP" -maxdepth 2 -newer "$RUNNER_TEMP/proxy.py" ! -name proxy.log 2> /dev/null | sed 's/^/temp: /'
           test "$OUTCOME" != success
 
       - if: steps.node.outcome != 'success'
@@ -114,6 +158,7 @@ jobs:
         timeout-minutes: 5
 
       - run: |
+          command -v node
           node --version
           node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major === 26 && minor >= 13 ? 0 : 1)'
           npm ci
