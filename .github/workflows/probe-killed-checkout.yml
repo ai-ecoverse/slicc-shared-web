@@ -37,7 +37,7 @@ env:
             request += data
         host, port = request.split()[1].decode().split(':')
         print(f'{time.strftime("%H:%M:%S")} CONNECT {host}:{port}', flush=True)
-        hit = '*' in hosts or any(host == h or host.endswith('.' + h) for h in hosts)
+        hit = '*' in hosts or host in hosts
         if mode == 'stall' and hit:
             client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
             time.sleep(3600)
