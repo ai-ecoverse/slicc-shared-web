@@ -117,6 +117,7 @@ The inputs people set most:
 | `runs-on` | `cloud-run-job` | the heavy jobs; `light-runs-on` (`ubuntu-latest`) the quick ones |
 | `test-glob` | `test/integration/**/*.test.mjs` | the files to split into shards |
 | `shards` | `4` | or set `shard-target-minutes` to size them by time |
+| `test-concurrency` | `1` | the `--test-concurrency` your `test` command passes, so the split plans each shard's wall time with that many files at a time, in the order Node sorts them |
 | `windows-test` | none | a `pwsh` command that `integration` then requires |
 | `test-secrets`, `deploy-secrets`, `release-secrets` | none | names for the numbered secrets |
 | `review-prompt` | none | added to the reviewers' shared prompt |
