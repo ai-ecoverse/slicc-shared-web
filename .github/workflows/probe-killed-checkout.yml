@@ -9,7 +9,7 @@ permissions:
 env:
   PROXY: |
     import socket, sys, threading, time
-    mode, rate = sys.argv[1], int(sys.argv[2])
+    mode, rate, hosts = sys.argv[1], int(sys.argv[2]), sys.argv[3].split(',')
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(('127.0.0.1', 8888))
@@ -37,14 +37,15 @@ env:
             request += data
         host, port = request.split()[1].decode().split(':')
         print(f'{time.strftime("%H:%M:%S")} CONNECT {host}:{port}', flush=True)
-        if mode == 'stall':
+        hit = '*' in hosts or any(host == h or host.endswith('.' + h) for h in hosts)
+        if mode == 'stall' and hit:
             client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
             time.sleep(3600)
             return
         upstream = socket.create_connection((host, int(port)))
         client.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
         threading.Thread(target=pipe, args=(client, upstream, False), daemon=True).start()
-        pipe(upstream, client, True)
+        pipe(upstream, client, hit)
     while True:
         client, _ = server.accept()
         threading.Thread(target=handle, args=(client,), daemon=True).start()
@@ -57,15 +58,17 @@ jobs:
         depth: [1, 0]
         mode: [slow, stall]
         attempt: [1, 2]
+        hosts: ['*']
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: A local proxy that relays 2 KB/s, or stalls every connection after CONNECT
         env:
           MODE: ${{ matrix.mode }}
+          HOSTS: ${{ matrix.hosts }}
         run: |
           printf '%s' "$PROXY" > "$RUNNER_TEMP/proxy.py"
-          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 "$HOSTS" > "$RUNNER_TEMP/proxy.log" 2>&1 &
           for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/8888) 2> /dev/null && exit 0; sleep 0.1; done
           exit 1
 
@@ -86,8 +89,22 @@ jobs:
           sed 's/^/proxy: /' "$RUNNER_TEMP/proxy.log"
           find .git -maxdepth 1 2> /dev/null | sort | sed 's/^/top: /'
           find .git \( -name '*.lock' -o -name 'tmp_*' -o -name '*.keep' -o -name 'shallow*' -o -name '*.pack' \) -exec ls -l {} + 2> /dev/null | sed 's/^/left: /'
-          pgrep -a -f 'git (fetch|index-pack|remote-https)' | sed 's/^/still running: /' || true
+          pgrep -a -f '/git ' | sed 's/^/still running: /' || true
           test "$OUTCOME" != success
+
+      - name: Stop the timed-out checkout's git
+        if: steps.checkout.outcome != 'success'
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          pkill -KILL -f '/git ' || true
+          for _ in $(seq 50); do pgrep -f '/git ' > /dev/null || exit 0; sleep 0.1; done
+          exit 1
+
+      - name: Nothing of the timed-out checkout still runs
+        run: |
+          pgrep -a -f '/git ' | sed 's/^/still running: /' || true
+          test -z "$(pgrep -f '/git ')"
 
       - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -113,7 +130,8 @@ jobs:
       fail-fast: false
       matrix:
         mode: [slow, stall]
-        version: ['>=26.13.0 <27', '26.13.0']
+        version: ['26.13.0']
+        hosts: ['github.com,release-assets.githubusercontent.com,objects.githubusercontent.com']
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -122,9 +140,10 @@ jobs:
       - name: A local proxy that relays 2 KB/s, or stalls every connection after CONNECT
         env:
           MODE: ${{ matrix.mode }}
+          HOSTS: ${{ matrix.hosts }}
         run: |
           printf '%s' "$PROXY" > "$RUNNER_TEMP/proxy.py"
-          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 > "$RUNNER_TEMP/proxy.log" 2>&1 &
+          nohup python3 "$RUNNER_TEMP/proxy.py" "$MODE" 2048 "$HOSTS" > "$RUNNER_TEMP/proxy.log" 2>&1 &
           for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/8888) 2> /dev/null && exit 0; sleep 0.1; done
           exit 1
 
@@ -135,7 +154,7 @@ jobs:
           cache: npm
         env:
           https_proxy: http://127.0.0.1:8888
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 2
         continue-on-error: true
 
@@ -156,7 +175,7 @@ jobs:
           node-version: ${{ matrix.version }}
           cache: npm
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 5
 
       - run: |
