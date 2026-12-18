@@ -45,6 +45,9 @@ on:
       max-shards:
         type: number
         default: 20
+      test-concurrency:
+        type: number
+        default: 1
       deploy:
         type: string
         default: ''
@@ -339,6 +342,7 @@ jobs:
           TOTAL: ${{ steps.shards.outputs.total }}
           TARGET: ${{ inputs.shard-target-minutes }}
           MAX: ${{ inputs.max-shards }}
+          CONCURRENCY: ${{ inputs.test-concurrency }}
           GH_TOKEN: ${{ github.token }}
           PICK: ${{ runner.temp }}/pick/pick.json
           ATTEMPT: ${{ github.run_attempt }}
@@ -346,8 +350,9 @@ jobs:
           node --input-type=module <<'EOF' | tee -a "$GITHUB_OUTPUT"
           import { globSync, readFileSync } from 'node:fs';
           import { inflateRawSync } from 'node:zlib';
-          const { GLOB, TOTAL, TARGET, MAX, GH_TOKEN, PICK, ATTEMPT, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
+          const { GLOB, TOTAL, TARGET, MAX, CONCURRENCY, GH_TOKEN, PICK, ATTEMPT, GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: self } = process.env;
           const RUNS = 10;
+          const slots = Math.max(1, Math.floor(Number(CONCURRENCY) || 1));
           const pick = (() => {
             try {
               return JSON.parse(readFileSync(PICK, 'utf8'));
@@ -441,7 +446,7 @@ jobs:
             for (const { seconds, duration, walled: byWall } of calls) {
               const sum = [...seconds.values()].reduce((a, b) => a + b, 0);
               const share = duration > 0 && sum > 0;
-              const scale = share ? duration / sum : 1;
+              const scale = share ? (slots > 1 ? Math.max(1, duration / sum) : duration / sum) : 1;
               reports += 1;
               if (share) scaled += 1;
               for (const [file, time] of seconds) {
@@ -468,21 +473,31 @@ jobs:
           else if (target > 0) {
             const sum = files.reduce((all, file) => all + typical(file), 0);
             const most = Math.max(1, Math.min(Number(MAX), files.length));
-            total = Math.min(Math.max(1, Math.ceil(sum / target)), most);
+            total = Math.min(Math.max(1, Math.ceil(sum / slots / target)), most);
             const slow = files.filter((file) => alone.get(file) > target);
-            console.error(`shard-target-minutes ${TARGET}: ~${Math.round(sum)} s of tests at each file's median, so ${total} shards${Math.ceil(sum / target) > most ? `, capped at ${most} by max-shards ${MAX}` : ''}`);
+            console.error(`shard-target-minutes ${TARGET}: ~${Math.round(sum)} s of tests at each file's median${slots > 1 ? `, ${slots} files at a time` : ''}, so ${total} shards${Math.ceil(sum / slots / target) > most ? `, capped at ${most} by max-shards ${MAX}` : ''}`);
             if (slow.length) console.error(`${slow.length} files took over ${TARGET} minutes in every run, so no shard count brings their shard under it: ${slow.join(', ')}`);
           }
-          const shards = Array.from({ length: total }, () => ({ load: 0, swings: 0, files: [] }));
+          const wall = (names) => {
+            const busy = Array(slots).fill(0);
+            for (const name of [...names].sort()) {
+              const free = busy.indexOf(Math.min(...busy));
+              busy[free] += weight(name);
+            }
+            return Math.max(...busy);
+          };
+          const shards = Array.from({ length: total }, () => ({ load: 0, wall: 0, swings: 0, files: [] }));
           const order = [...files].sort((a, b) => weight(b) - weight(a) || a.localeCompare(b));
           for (const file of [...order.filter((file) => swings.has(file)), ...order.filter((file) => !swings.has(file))]) {
             const swing = swings.has(file);
-            const lightest = shards.reduce((min, shard) => ((swing && shard.swings !== min.swings ? shard.swings < min.swings : shard.load < min.load) ? shard : min));
+            const after = new Map(shards.map((shard) => [shard, slots > 1 ? wall([...shard.files, file]) : shard.load]));
+            const lightest = shards.reduce((min, shard) => ((swing && shard.swings !== min.swings ? shard.swings < min.swings : after.get(shard) !== after.get(min) ? after.get(shard) < after.get(min) : shard.load < min.load) ? shard : min));
             lightest.load += weight(file);
             lightest.swings += swing;
             lightest.files.push(file);
+            lightest.wall = wall(lightest.files);
           }
-          shards.forEach((shard, i) => console.error(`shard ${i}: ${shard.files.length} files, ~${Math.round(shard.load)} s`));
+          shards.forEach((shard, i) => console.error(`shard ${i}: ${shard.files.length} files, ~${Math.round(shard.load)} s${slots > 1 ? `, ~${Math.round(shard.wall)} s of wall time at ${slots} files at a time in Node's order` : ''}`));
           const from = runs.map((run) => `${run.event} ${run.id}`).join(', ');
           console.error(`timings for ${weights.size} of ${files.length} files, ${walled.size} by wall time, the most each took in ${runs.length} runs${from ? ` (${from})` : ''}`);
           console.error(`${scaled} of ${reports} node --test reports named their duration, so each of their files counts its share of it`);

@@ -103,12 +103,11 @@ function api({ queued = [], pulls = [], timings = [], perRun = {}, zips = {} }) 
   return fixture;
 }
 
-function split(fixture, total = 2, pick = undefined, extra = {}) {
+function split(fixture, total = 2, pick = undefined, extra = {}, names = ['a', 'b', 'c', 'd']) {
   const dir = mkdtempSync(join(tmpdir(), 'slicc-split-'));
   dirs.push(dir);
   mkdirSync(join(dir, 'test/integration'), { recursive: true });
-  for (const name of ['a', 'b', 'c', 'd'])
-    writeFileSync(join(dir, `test/integration/${name}.test.mjs`), '');
+  for (const name of names) writeFileSync(join(dir, `test/integration/${name}.test.mjs`), '');
   writeFileSync(join(dir, 'api.json'), JSON.stringify(fixture));
   writeFileSync(join(dir, 'mock.mjs'), mock);
   writeFileSync(join(dir, 'output'), '');
@@ -567,4 +566,119 @@ test('shard-target-minutes counts each file at its median, while the split still
   const one = split(fixture, 7, undefined, { TARGET: '1' });
   assert.equal(one.total, 1);
   assert.match(one.stderr, /~40 s of tests at each file's median, so 1 shards\n/);
+});
+
+const sixFiles = (xml = '') =>
+  api({
+    queued: [run(3, 'merge_group')],
+    timings: [artifact(30, 'timings', 3)],
+    zips: {
+      30: [
+        [
+          'junit-0/0-1.times',
+          times([
+            ['a', 10],
+            ['b', 10],
+            ['c', 10],
+            ['d', 10],
+            ['e', 10],
+            ['f', 20],
+          ]),
+        ],
+        ...(xml ? [['junit-0/0.xml', xml]] : []),
+      ],
+    },
+  });
+const six = ['a', 'b', 'c', 'd', 'e', 'f'];
+
+test('with test-concurrency, each file goes to the shard whose wall time it raises least, running that many files at a time in the order Node sorts them', () => {
+  const { shards, stderr } = split(sixFiles(), 2, undefined, { CONCURRENCY: '2' }, six);
+  assert.deepEqual(shards, [
+    ['f', 'c'],
+    ['a', 'b', 'd', 'e'],
+  ]);
+  assert.match(
+    stderr,
+    /shard 0: 2 files, ~30 s, ~20 s of wall time at 2 files at a time in Node's order\nshard 1: 4 files, ~40 s, ~20 s of wall time at 2 files at a time in Node's order\n/
+  );
+  const one = split(sixFiles(), 2, undefined, {}, six);
+  assert.deepEqual(one.shards, [
+    ['f', 'c', 'e'],
+    ['a', 'b', 'd'],
+  ]);
+  assert.match(one.stderr, /shard 0: 3 files, ~40 s\nshard 1: 3 files, ~30 s\n/);
+  const same = split(sixFiles(), 2, undefined, { CONCURRENCY: '1' }, six);
+  assert.deepEqual(same.shards, one.shards);
+  assert.equal(same.stderr, one.stderr);
+});
+
+test('with test-concurrency, Node running a shorter file first leaves the longer one to finish last', () => {
+  const { shards, stderr } = split(
+    api({
+      queued: [run(3, 'merge_group')],
+      timings: [artifact(30, 'timings', 3)],
+      zips: {
+        30: [
+          [
+            'junit-0/0-1.times',
+            times([
+              ['a', 10],
+              ['b', 10],
+              ['c', 10],
+              ['d', 30],
+            ]),
+          ],
+        ],
+      },
+    }),
+    1,
+    undefined,
+    { CONCURRENCY: '2' }
+  );
+  assert.deepEqual(shards, [['d', 'a', 'b', 'c']]);
+  assert.match(
+    stderr,
+    /shard 0: 4 files, ~60 s, ~40 s of wall time at 2 files at a time in Node's order\n/
+  );
+});
+
+test('with test-concurrency, a run whose files overlapped counts each file at its own wall time, not its share of the run', () => {
+  const xml =
+    '<testsuites>\n<testcase name="x" file="/w/test/integration/f.test.mjs" time="19"/>\n<!-- duration_ms 35000 -->\n</testsuites>';
+  const shared = split(sixFiles(xml), 1, undefined, {}, six);
+  assert.match(shared.stderr, /shard 0: 6 files, ~35 s\n/);
+  const own = split(sixFiles(xml), 1, undefined, { CONCURRENCY: '2' }, six);
+  assert.match(
+    own.stderr,
+    /shard 0: 6 files, ~70 s, ~40 s of wall time at 2 files at a time in Node's order\n/
+  );
+});
+
+test('with test-concurrency, shard-target-minutes counts the time that many files at a time take', () => {
+  const { total, stderr } = split(
+    sixFiles(),
+    7,
+    undefined,
+    { TARGET: '0.5', CONCURRENCY: '2' },
+    six
+  );
+  assert.equal(total, 2);
+  assert.match(
+    stderr,
+    /shard-target-minutes 0\.5: ~70 s of tests at each file's median, 2 files at a time, so 2 shards\n/
+  );
+  const one = split(sixFiles(), 7, undefined, { TARGET: '0.5' }, six);
+  assert.equal(one.total, 3);
+  assert.match(
+    one.stderr,
+    /shard-target-minutes 0\.5: ~70 s of tests at each file's median, so 3 shards\n/
+  );
+});
+
+test('test-concurrency is an opt-in number input that reaches the split', () => {
+  assert.match(text, /\n {6}test-concurrency:\n {8}type: number\n {8}default: 1\n/);
+  assert.match(
+    job('plan'),
+    /MAX: \$\{\{ inputs\.max-shards \}\}\n {10}CONCURRENCY: \$\{\{ inputs\.test-concurrency \}\}\n/
+  );
 });
