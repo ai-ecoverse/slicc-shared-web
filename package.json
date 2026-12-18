@@ -38,7 +38,8 @@
     "./harness": "./harness/index.mjs",
     "./harness/global": "./harness/global.mjs",
     "./pnpmfile.mjs": "./pnpmfile.mjs",
-    "./testing": "./testing/index.mjs"
+    "./testing": "./testing/index.mjs",
+    "./stub-import": "./unit/stub-import.mjs"
   },
   "bin": {
     "slicc-agents-md": "bin/slicc-agents-md.sh",
