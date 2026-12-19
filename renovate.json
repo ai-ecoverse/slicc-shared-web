@@ -1,4 +1,10 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>ai-ecoverse/slicc-shared-web"]
+  "extends": ["github>ai-ecoverse/slicc-shared-web"],
+  "packageRules": [
+    {
+      "matchPackageNames": ["@ai-ecoverse/slicc-browsers"],
+      "allowedVersions": "<=1.83.7"
+    }
+  ]
 }
