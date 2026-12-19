@@ -16,6 +16,7 @@ Configuration shared by SLICC's web repos ([slicc-bios](https://github.com/ai-ec
 | `pnpmfile.mjs` | Lets pnpm install our own fresh `@ai-ecoverse/*` releases | a pnpm [config dependency](https://pnpm.io/config-dependencies) |
 | `harness/` | The integration-test harness, [below](#integration-test-harness) | `import { launch } from '@ai-ecoverse/slicc-shared-web/harness'` |
 | `testing/` | Git fixtures for tests (`initFixtureRepo`, `commit`, `commitAll`) that pass the AI git wrapper | `import { commitAll, initFixtureRepo } from '@ai-ecoverse/slicc-shared-web/testing'` |
+| `unit/stub-import.mjs` | Runs a page's entry module in a unit test with every import stubbed, [below](#unit-testing-a-page-entry) | `import { stubImport } from '@ai-ecoverse/slicc-shared-web/stub-import'` |
 
 ## Install
 
@@ -185,6 +186,33 @@ The diff-coverage hook runs only the unit tests whose imports reach the staged f
 ```sh
 SLICC_UNIT_ALL=1 git commit
 ```
+
+## Unit-testing a page entry
+
+A page's entry module, such as slicc-bios's `src/seed/os.js`, imports dozens of modules and starts the page from top-level code, so no unit test can import it as it is, and the diff-coverage hook can't cover a line changed there. `stubImport` imports it with every import replaced by a stub module. The stub module exports the names the entry takes from that module, read from its `import` statements. A test overrides only what it needs:
+
+```js
+import { stubImport } from '@ai-ecoverse/slicc-shared-web/stub-import';
+
+const made = [];
+await stubImport({
+  entry: new URL('../../src/seed/os.js', import.meta.url),
+  load: () => import('../../src/seed/os.js'),
+  globals: { location: new URL('http://localhost:8080/os/') },
+  modules: {
+    './tabs.js': { claim: async () => ({ owner: false, next: new Promise(() => {}) }) },
+    './updates.js': (real) => ({ ...real, createUpdates: (options) => made.push(options) }),
+  },
+  until: () => made.length > 0,
+});
+```
+
+- `load` must be written out as an `import()` of the entry, so the hook sees that the test reaches it.
+- `modules` maps each specifier, as the entry writes it, to an object of named exports. Use a function to wrap the real module instead.
+- Any name left out is a stub: a function you can call, construct, read any property from, `await` (it gives itself back) and iterate (it yields nothing). As a string it is empty, and as a number it is 0. Browser globals (`document`, `localStorage`, `window` and the rest of `BROWSER_GLOBALS`) are stubs too, and `globals` sets more.
+- Timers the entry starts don't keep the process alive.
+- `stubImport` resolves once `until()` is true. It rejects if the entry throws or finishes first, or if the wait takes longer than `ms` (default 10 s). The globals come back when the entry finishes or `restore()` is called. Call it in `t.after` if the entry may never finish.
+- A module runs once per process, so each entry can be imported once per test file.
 
 ## How long a test file may be
 
