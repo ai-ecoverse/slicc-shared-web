@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { importsOf, stubImport } from '../../unit/stub-import.mjs';
 
 const here = (path) => new URL(`./stub-import/${path}`, import.meta.url);
@@ -38,6 +41,44 @@ test('stubImport runs an entry module with every import replaced: overrides by n
     undefined,
     'the browser globals are gone once the entry finishes'
   );
+});
+
+test('stubImport wraps an installed package resolved from the entry, and reads names from an import with comments or a string name', async () => {
+  await stubImport({
+    entry: here('packages.mjs'),
+    load: () => import('./stub-import/packages.mjs'),
+    modules: { acorn: (real) => ({ ...real, parse: (code) => `wrapped ${code}` }) },
+    until: () => globalThis.stubImportPackages !== undefined,
+  });
+  assert.deepEqual(globalThis.stubImportPackages, {
+    parsed: 'wrapped 1',
+    version: 'string',
+    kebab: 'function',
+  });
+});
+
+test('stubImport runs an entry whose import declaration carries comments', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'stub-import-')), 'commented.mjs');
+  writeFileSync(
+    file,
+    [
+      'import {',
+      '  start, // starts the page',
+      '  /* the stop */ stop,',
+      "} from 'no-such-package';",
+      '',
+      'start();',
+      'globalThis.stubImportCommented = typeof stop;',
+      '',
+    ].join('\n')
+  );
+  const entry = pathToFileURL(file);
+  await stubImport({
+    entry,
+    load: () => import(entry.href),
+    until: () => globalThis.stubImportCommented !== undefined,
+  });
+  assert.equal(globalThis.stubImportCommented, 'function');
 });
 
 test('stubImport says how the entry failed when it throws before the wait is met, and puts the globals back', async () => {
@@ -86,8 +127,11 @@ test('importsOf reads the names an entry takes from each module: named, aliased,
   const found = importsOf(
     [
       "import one, { two, three as four } from './a.js';",
+      "import './side-effect.js';",
       "import * as ns from 'pkg';",
-      "import {\n  five,\n  six,\n} from './b.js';",
+      "import { 'kebab-name' as kebab, twelve } from './c.js';",
+      "ns['eleven']();",
+      "import {\n  five, // the fifth\n  six,\n} from './b.js';",
       'const { seven, eight: nine } = ns;',
       'ns.ten();',
     ].join('\n')
@@ -96,8 +140,20 @@ test('importsOf reads the names an entry takes from each module: named, aliased,
     Object.fromEntries([...found].map(([spec, names]) => [spec, [...names].sort()])),
     {
       './a.js': ['default', 'three', 'two'],
-      pkg: ['eight', 'seven', 'ten'],
+      pkg: ['eight', 'eleven', 'seven', 'ten'],
       './b.js': ['five', 'six'],
+      './c.js': ['kebab-name', 'twelve'],
+      './side-effect.js': [],
     }
   );
+});
+
+test('importsOf strips TypeScript types from a .ts or .mts entry before it reads the imports', () => {
+  const found = importsOf(
+    "import { start } from './page.js';\nconst size: number = 1;\n",
+    'entry.mts'
+  );
+  assert.deepEqual(Object.fromEntries([...found].map(([spec, names]) => [spec, [...names]])), {
+    './page.js': ['start'],
+  });
 });

@@ -1,7 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parse } from 'acorn';
+import { compile, typed } from './typescript.mjs';
 
 const SCHEME = 'slicc-stub-import:';
+const REAL = 'slicc-stub-import-real:';
 const KEY = Symbol.for('slicc.stub-import');
 
 export const BROWSER_GLOBALS = [
@@ -21,30 +25,54 @@ export const BROWSER_GLOBALS = [
   'ResizeObserver',
 ];
 
-export function importsOf(source) {
+const named = (node) => (node.type === 'Literal' ? String(node.value) : node.name);
+
+function walk(node, visit) {
+  if (!node || typeof node.type !== 'string') return;
+  visit(node);
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) for (const item of value) walk(item, visit);
+    else if (value && typeof value === 'object') walk(value, visit);
+  }
+}
+
+export function importsOf(source, filename = 'entry.mjs') {
+  const code = typed.test(filename) ? compile(source, filename).code : source;
+  const tree = parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
   const found = new Map();
+  const namespaces = new Map();
   const add = (spec, name) => {
     if (!found.has(spec)) found.set(spec, new Set());
-    if (name) found.get(spec).add(name);
+    if (name !== undefined) found.get(spec).add(name);
   };
-  const statement = /^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/gm;
-  for (const [, clause, spec] of source.matchAll(statement)) {
-    add(spec);
-    const star = /\*\s+as\s+([\w$]+)/.exec(clause);
-    if (star) {
-      const name = star[1].replace(/\$/g, '\\$');
-      for (const [, used] of source.matchAll(new RegExp(`(?<![\\w$.])${name}\\.([\\w$]+)`, 'g')))
-        add(spec, used);
-      const destructured = new RegExp(`\\{([^}]*)\\}\\s*=\\s*${name}(?![\\w$])`, 'g');
-      for (const [, list] of source.matchAll(destructured))
-        for (const part of list.split(',')) add(spec, part.trim().split(/\s*:\s*/)[0]);
+  for (const node of tree.body) {
+    if (node.type !== 'ImportDeclaration') continue;
+    add(node.source.value);
+    for (const specifier of node.specifiers) {
+      if (specifier.type === 'ImportDefaultSpecifier') add(node.source.value, 'default');
+      else if (specifier.type === 'ImportSpecifier')
+        add(node.source.value, named(specifier.imported));
+      else namespaces.set(specifier.local.name, node.source.value);
     }
-    const head = clause.replace(/\{[\s\S]*\}/, '').replace(/\*\s+as\s+[\w$]+/, '');
-    if (/[\w$]/.test(head)) add(spec, 'default');
-    const braces = /\{([\s\S]*)\}/.exec(clause);
-    if (braces)
-      for (const part of braces[1].split(',')) add(spec, part.trim().split(/\s+as\s+/)[0]);
   }
+  walk(tree, (node) => {
+    if (
+      node.type === 'MemberExpression' &&
+      node.object.type === 'Identifier' &&
+      namespaces.has(node.object.name) &&
+      (!node.computed || node.property.type === 'Literal')
+    )
+      add(namespaces.get(node.object.name), named(node.property));
+    if (
+      node.type === 'VariableDeclarator' &&
+      node.id.type === 'ObjectPattern' &&
+      node.init?.type === 'Identifier' &&
+      namespaces.has(node.init.name)
+    )
+      for (const property of node.id.properties)
+        if (property.type === 'Property' && (!property.computed || property.key.type === 'Literal'))
+          add(namespaces.get(node.init.name), named(property.key));
+  });
   return found;
 }
 
@@ -79,6 +107,10 @@ function hooks() {
   globalThis[KEY] = state;
   registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(REAL)) {
+        const [entryUrl, spec] = specifier.slice(REAL.length).split('#').map(decodeURIComponent);
+        return nextResolve(spec, { ...context, parentURL: entryUrl });
+      }
       const entry = state.entries.get(context.parentURL?.split('?')[0]);
       if (entry && !specifier.startsWith('node:'))
         return {
@@ -93,11 +125,8 @@ function hooks() {
       const names = [...(state.entries.get(entryUrl).names.get(spec) ?? [])];
       const lines = [
         `const m = await globalThis[Symbol.for('slicc.stub-import')].module(${JSON.stringify(entryUrl)}, ${JSON.stringify(spec)});`,
-        ...names.map((name) =>
-          name === 'default'
-            ? 'export default m.default;'
-            : `export const ${name} = m[${JSON.stringify(name)}];`
-        ),
+        ...names.map((name, i) => `const v${i} = m[${JSON.stringify(name)}];`),
+        `export { ${names.map((name, i) => `v${i} as ${JSON.stringify(name)}`).join(', ')} };`,
       ];
       return { format: 'module', source: lines.join('\n'), shortCircuit: true };
     },
@@ -105,7 +134,10 @@ function hooks() {
   state.module = async (entryUrl, spec) => {
     const entry = state.entries.get(entryUrl);
     const given = entry.modules[spec];
-    const real = typeof given === 'function' ? await import(new URL(spec, entryUrl).href) : null;
+    const real =
+      typeof given === 'function'
+        ? await import(`${REAL}${encodeURIComponent(entryUrl)}#${encodeURIComponent(spec)}`)
+        : null;
     const chosen = real ? given(real) : (given ?? {});
     return Object.fromEntries(
       [...(entry.names.get(spec) ?? [])].map((name) => [
@@ -126,10 +158,14 @@ export async function stubImport({
   until = () => true,
   ms = 10000,
 }) {
-  const url = new URL(entry).href;
+  const url = pathToFileURL(realpathSync(fileURLToPath(new URL(entry)))).href;
   const state = hooks();
   if (state.entries.has(url)) throw new Error(`stubImport: ${url} was already imported`);
-  state.entries.set(url, { url, modules, names: importsOf(readFileSync(new URL(url), 'utf8')) });
+  state.entries.set(url, {
+    url,
+    modules,
+    names: importsOf(readFileSync(new URL(url), 'utf8'), new URL(url).pathname),
+  });
   const saved = new Map();
   const define = (name, value) => {
     if (!saved.has(name)) saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
