@@ -247,7 +247,7 @@ test('the retry runs the same action and inputs on the fallback model, and only 
   assert.equal(retry.continueOnError, false);
   assert.deepEqual(
     reviewer.filter((step) => step.continueOnError).map((step) => step.id),
-    ['claude', 'codex']
+    ['checkout', 'checkout-base', 'node', 'claude', 'codex']
   );
 });
 

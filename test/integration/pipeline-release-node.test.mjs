@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { steps } from './pipeline-steps.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const text = readFileSync(`${root}/.github/workflows/pipeline.yml`, 'utf8');
@@ -38,8 +39,10 @@ function input(name) {
   return fields;
 }
 
-const versions = (lines) =>
-  lines.map((line) => /^ {10}node-version:\s*(.+?)\s*$/.exec(line)?.[1]).filter(Boolean);
+const versions = (name) =>
+  steps(name)
+    .filter((step) => step.uses?.startsWith('actions/setup-node@'))
+    .map((step) => step.with['node-version']);
 
 function satisfies(range, version) {
   const parse = (v) => v.split('.').map(Number);
@@ -75,13 +78,15 @@ test('release-node-version is a string input whose default guarantees Node 26.13
 
 test('release sets up Node at release-node-version and nothing else does', () => {
   const all = jobs();
-  assert.deepEqual(versions(all.release), ['${{ inputs.release-node-version }}']);
-  for (const [name, lines] of Object.entries(all)) {
+  assert.deepEqual(versions('release'), [
+    '${{ inputs.release-node-version }}',
+    '${{ inputs.release-node-version }}',
+  ]);
+  for (const name of Object.keys(all)) {
     if (name === 'release') continue;
-    for (const version of versions(lines))
-      assert.equal(version, '${{ inputs.node-version }}', name);
+    for (const version of versions(name)) assert.equal(version, '${{ inputs.node-version }}', name);
   }
-  assert.equal(text.split('inputs.release-node-version').length - 1, 1);
+  assert.equal(text.split('inputs.release-node-version').length - 1, 2);
 });
 
 test('the README lists release-node-version with its default', () => {

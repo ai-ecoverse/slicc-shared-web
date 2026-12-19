@@ -4,7 +4,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const text = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
+const written = readFileSync(join(root, '.github/workflows/pipeline.yml'), 'utf8');
+
+export const stepAnchors = {};
+for (const match of written.matchAll(/^ {6}- &([\w-]+)\n((?: {8}.*\n|\n(?= {8}))+)/gm))
+  stepAnchors[match[1]] = match[2].trimEnd();
+
+const text = written.replace(/^ {6}- \*([\w-]+)$/gm, (_, name) => {
+  assert.ok(stepAnchors[name], `no step anchored &${name}`);
+  return `      - ${stepAnchors[name].slice(8)}`;
+});
 
 export function job(name) {
   const start = text.indexOf(`\n  ${name}:\n`);
@@ -67,7 +76,9 @@ export function steps(jobName) {
   return job(jobName)
     .split(/\n(?= {6}- )/)
     .slice(1)
-    .map((raw) => {
+    .map((step) => {
+      const anchor = /^ {6}- &([\w-]+)\n/.exec(step)?.[1];
+      const raw = step.replace(/^( {6}- )&[\w-]+\n {8}/, '$1');
       const lines = raw.replace(/^ {6}- /, '        ').split('\n');
       let run;
       const at = lines.findIndex((line) => /^ {8}run: (&[\w-]+ )?\|$/.test(line));
@@ -87,6 +98,8 @@ export function steps(jobName) {
       return {
         raw,
         lines,
+        anchor,
+        timeoutMinutes: field(lines, 'timeout-minutes'),
         id: field(lines, 'id'),
         name: field(lines, 'name'),
         if: field(lines, 'if'),
