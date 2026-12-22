@@ -246,14 +246,21 @@ export function problem(rerun, retry) {
   return ran ? '' : 'the rerun ran no test';
 }
 
-function recovered(before, after) {
-  if (!after || statusOf(after) === 'fail') return false;
+function loaded(file, retry, rerun) {
+  if (rerun.exit !== 0) return false;
+  const own = [...retry.values()].filter((test) => test.file === file).map(statusOf);
+  return own.includes('pass') && !own.includes('fail');
+}
+
+function recovered(before, after, { retry, rerun }) {
+  if (!after) return before.name === before.file && loaded(before.file, retry, rerun);
+  if (statusOf(after) === 'fail') return false;
   return [...before.leaves].every(
     ([path, status]) => status !== 'fail' || after.leaves.get(path) === 'pass'
   );
 }
 
-function row(before, after, broken, rules) {
+function row(before, after, { broken, retry, rerun, rules }) {
   const test = before ?? after;
   const base = {
     file: test.file,
@@ -266,7 +273,7 @@ function row(before, after, broken, rules) {
     excused: false,
   };
   if (base.first === 'fail') {
-    if (broken || !recovered(before, after)) return { ...base, kind: 'failure' };
+    if (broken || !recovered(before, after, { retry, rerun })) return { ...base, kind: 'failure' };
     const kind = category(test, rules);
     return { ...base, kind, excused: kind === 'known', issue: rules.known[base.key]?.issue };
   }
@@ -286,7 +293,7 @@ export function judge({ first, retry, rerun, ...rules }) {
     const after = failedFirst || !broken ? retry?.get(id) : undefined;
     const test = before ?? after;
     if (!test || (!failedFirst && !files.has(test.file))) continue;
-    rows.push(row(before, after, broken, rules));
+    rows.push(row(before, after, { broken, retry, rerun, rules }));
   }
   const failing = rows.filter((entry) => entry.first === 'fail');
   const ok =
@@ -295,7 +302,10 @@ export function judge({ first, retry, rerun, ...rules }) {
 }
 
 function describe(entry, reason) {
-  if (entry.kind === 'failure') return reason ? `failed, not rerun: ${reason}` : 'failed twice';
+  if (entry.kind === 'failure') {
+    if (reason) return `failed, not rerun: ${reason}`;
+    return entry.retry === 'missing' ? 'failed, then missing on the retry' : 'failed twice';
+  }
   if (entry.manual && entry.kind === 'picked') {
     const tests = entry.picked === 1 ? 'test' : 'tests';
     return `failed on attempt ${entry.from} with ${entry.picked} ${tests} of its file skipped by the test model, then passed on attempt ${entry.attempt}`;
