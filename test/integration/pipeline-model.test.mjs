@@ -237,7 +237,7 @@ test('a file that fails with tests skipped by the model is named, with the count
   assert.doesNotMatch(verdictRun(ran + modelled, pick), /::warning/);
 });
 
-test('the model job runs on pushes to main and in the merge queue, one at a time, prunes only on main, and uploads the model only when it built one', () => {
+test('the model job runs on pushes to main one at a time and in the merge queue each on its own, prunes only on main, and uploads the model only when it built one', () => {
   const body = job('model');
   assert.equal(evaluate(jobIf('model'), context('push', 'build')), true);
   assert.equal(evaluate(jobIf('model'), context('push', 'off')), false);
@@ -259,10 +259,18 @@ test('the model job runs on pushes to main and in the merge queue, one at a time
   ])
     assert.equal(evaluate(mode, context(event, given)), expected, `${event} ${given}`);
   assert.match(body, /\n {4}continue-on-error: true\n/);
-  assert.match(
-    body,
-    /\n {4}concurrency:\n {6}group: test-model-\$\{\{ github\.repository \}\}\n {6}cancel-in-progress: false\n/
+  const [, group] = /\n {4}concurrency:\n {6}group: (.+)\n {6}cancel-in-progress: false\n/.exec(
+    body
   );
+  const name = (event, id) =>
+    group.replace(/\$\{\{.*?\}\}/g, (part) =>
+      evaluate(part, context(event, 'build', { repository: 'o/r', run_id: id }))
+    );
+  assert.equal(name('push', '1'), 'test-model-o/r');
+  for (const event of ['push', 'workflow_dispatch', 'pull_request'])
+    assert.equal(name(event, '2'), 'test-model-o/r', event);
+  assert.notEqual(name('merge_group', '1'), name('merge_group', '2'));
+  for (const id of ['1', '2']) assert.notEqual(name('merge_group', id), name('push', id), id);
   assert.match(
     body,
     /\n {4}permissions:\n {6}contents: write\n {6}pull-requests: write\n {6}actions: read\n/
