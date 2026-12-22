@@ -2582,7 +2582,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     continue-on-error: true
     concurrency:
-      group: test-model-${{ github.repository }}
+      group: test-model-${{ github.event_name == 'merge_group' && github.run_id || github.repository }}
       cancel-in-progress: false
     permissions:
       contents: write
