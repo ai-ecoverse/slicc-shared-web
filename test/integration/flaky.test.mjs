@@ -156,6 +156,10 @@ const FIXTURES = {
   cancels: `import { before, describe, it } from 'node:test';\ndescribe('cancels on retry', () => {\n  before(() => { if (${retried}) throw new Error('hook'); });\n  it('runs', () => { if (!(${retried})) throw new Error('first'); });\n});\n`,
   empty: `import { test } from 'node:test';\nif (!(${retried})) test('registers nothing on retry', () => { throw new Error('first'); });\n`,
   order: `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nlet written = false;\ntest('writes', () => {\n  written = true;\n});\ntest('reads', () => assert.ok(written, 'nothing written'));\n`,
+  loads: `import { readFileSync } from 'node:fs';\nimport { test } from 'node:test';\nif (!(${retried})) readFileSync('absent.wasm');\ntest('a program WebSocket goes through the Tailscale exit to a tailnet peer', () => {});\ntest('after a program closes its WebSocket to a tailnet peer, its own close code still arrives', () => {});\n`,
+  'loads-fails': `import { test } from 'node:test';\nif (!(${retried})) throw new Error('first');\ntest('passes', () => {});\ntest('fails on retry', () => { throw new Error('second'); });\n`,
+  'loads-skips': `import { test } from 'node:test';\nif (!(${retried})) throw new Error('first');\ntest('skips', { skip: true }, () => {});\n`,
+  vanishes: `import { test } from 'node:test';\nif (!(${retried})) test('is gone on retry', () => { throw new Error('first'); });\ntest('stays', () => {});\n`,
   slow: `import { test } from 'node:test';\ntest('hangs on retry', async () => {\n  if (!(${retried})) throw new Error('first');\n  await new Promise((resolve) => setTimeout(resolve, 60000));\n});\n`,
 };
 
@@ -419,6 +423,111 @@ test('a rerun that skips, cancels, runs no test, writes no JUnit or times out is
     assert.equal(record(dir).rows[0].excused, false, file);
     assert.equal((await integration(dir, { flaky })).status, 1, file);
   }
+});
+
+const LOADS = 'test/integration/tailscale-websocket.test.mjs';
+const loadsKey = id(LOADS, LOADS);
+const rowOf = (dir, name) => record(dir).rows.find((row) => row.name === name);
+
+test('a file that fails to load and passes on the retry is a flip, filed like the other flips of its run', async () => {
+  const dir = fixture({ 'tailscale-websocket': 'loads', flip: 'flip' });
+  const state = github();
+  const { flaky, sha } = await plan(dir);
+  const run = await shard(dir, { flaky, sha });
+  assert.equal(run.status, 1, run.out);
+  const { rerun, rows } = record(dir);
+  assert.equal(rerun.exit, 0);
+  assert.deepEqual(
+    rows
+      .filter((row) => row.file === LOADS)
+      .map(({ name, first, retry, kind }) => [name, first, retry, kind]),
+    [
+      [LOADS, 'fail', 'missing', 'new'],
+      [
+        'a program WebSocket goes through the Tailscale exit to a tailnet peer',
+        'missing',
+        'pass',
+        'pass',
+      ],
+      [
+        'after a program closes its WebSocket to a tailnet peer, its own close code still arrives',
+        'missing',
+        'pass',
+        'pass',
+      ],
+    ]
+  );
+  assert.doesNotMatch(run.out, /failed twice|missing on the retry/);
+  assert.equal((await integration(dir, { flaky, sha })).status, 1);
+  const { summary } = await report(dir, { flaky });
+  assert.deepEqual(
+    posted(state, 'POST', '/repos/o/r/issues')
+      .map((call) => call.body.title)
+      .sort(),
+    [
+      'flaky: flip.test.mjs › flips on its first try',
+      `flaky: tailscale-websocket.test.mjs › ${LOADS}`,
+    ],
+    summary
+  );
+  assert.ok(state.issues.some((issue) => issue.body.includes(`Key: \`${loadsKey}\``)));
+});
+
+test('a known file that fails to load and passes on the retry is excused', async () => {
+  const dir = fixture({ 'tailscale-websocket': 'loads', steady: 'steady' });
+  const flaky = JSON.stringify({ known: { [loadsKey]: { issue: 8, commit: null } }, changed: [] });
+  const run = await shard(dir, { flaky });
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /flaky: shard 0: PASS, 1 known flake passed on retry \(#8\)/);
+  const gate = await integration(dir, { flaky });
+  assert.equal(gate.status, 0, gate.out);
+  assert.match(gate.out, /1 known flake passed on retry \(#8\)/);
+});
+
+test('a file that fails to load stays a failure unless the rerun exits 0 with its own tests passing', async () => {
+  const flaky = JSON.stringify({ known: { [loadsKey]: { issue: 8, commit: null } }, changed: [] });
+  const all = 'node --test test/integration/*.test.mjs';
+  const onRetry = (command) =>
+    `if [ "\${SLICC_TEST_RETRY:-}" = 1 ]; then ${command}; else ${all}; fi`;
+  const cases = [
+    ['a rerun that exits 1', 'loads', `${all}; ${onRetry('exit 1')}`, 1],
+    [
+      'no test of the file in the retry',
+      'loads',
+      onRetry('node --test test/integration/flip.test.mjs'),
+      0,
+    ],
+    ['a failing test in the retry', 'loads-fails', onRetry(`${all} || true`), 0],
+    ['only skipped tests in the retry', 'loads-skips', all, 0],
+  ];
+  for (const [why, name, command, exit] of cases) {
+    const dir = fixture({ 'tailscale-websocket': name, flip: 'flip' });
+    const run = await shard(dir, { flaky, test: command });
+    assert.equal(run.status, 1, `${why}: ${run.out}`);
+    assert.equal(record(dir).rerun.exit, exit, `${why}: ${run.out}`);
+    const { first, retry, kind, excused } = rowOf(dir, LOADS);
+    assert.deepEqual(
+      { first, retry, kind, excused },
+      { first: 'fail', retry: 'missing', kind: 'failure', excused: false },
+      why
+    );
+    assert.equal(rowOf(dir, 'flips on its first try').kind, 'new', why);
+    assert.equal((await integration(dir, { flaky })).status, 1, why);
+  }
+});
+
+test('a named test missing on the retry stays a failure and says so', async () => {
+  const dir = fixture({ vanishes: 'vanishes' });
+  const state = github();
+  const { flaky, sha } = await plan(dir);
+  const run = await shard(dir, { flaky, sha });
+  assert.equal(run.status, 1, run.out);
+  assert.equal(record(dir).rerun.exit, 0);
+  assert.equal(rowOf(dir, 'is gone on retry').kind, 'failure');
+  assert.match(run.out, /› is gone on retry: failed, then missing on the retry\n/);
+  const { summary } = await report(dir, { flaky });
+  assert.match(summary, /› is gone on retry \| 0 \| failed, then missing on the retry \|/);
+  assert.equal(posted(state, 'POST', '/repos/o/r/issues').length, 0);
 });
 
 test('more failing files than flaky-retry are not rerun', async () => {
