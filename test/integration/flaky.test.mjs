@@ -159,6 +159,10 @@ const FIXTURES = {
   loads: `import { readFileSync } from 'node:fs';\nimport { test } from 'node:test';\nif (!(${retried})) readFileSync('absent.wasm');\ntest('a program WebSocket goes through the Tailscale exit to a tailnet peer', () => {});\ntest('after a program closes its WebSocket to a tailnet peer, its own close code still arrives', () => {});\n`,
   'loads-fails': `import { test } from 'node:test';\nif (!(${retried})) throw new Error('first');\ntest('passes', () => {});\ntest('fails on retry', () => { throw new Error('second'); });\n`,
   'loads-skips': `import { test } from 'node:test';\nif (!(${retried})) throw new Error('first');\ntest('skips', { skip: true }, () => {});\n`,
+  'loads-later': `import { test } from 'node:test';\nif (process.env.GITHUB_RUN_ATTEMPT === '1') throw new Error('absent.wasm');\ntest('passes', () => {});\n`,
+  'skips-later': `import { test } from 'node:test';\nif (process.env.GITHUB_RUN_ATTEMPT === '1') throw new Error('absent.wasm');\ntest('skips', { skip: true }, () => {});\n`,
+  half: `import { test } from 'node:test';\ntest('passes', () => {});\ntest('fails', () => { throw new Error('always'); });\n`,
+  skipped: `import { test } from 'node:test';\ntest('skips', { skip: true }, () => {});\n`,
   vanishes: `import { test } from 'node:test';\nif (!(${retried})) test('is gone on retry', () => { throw new Error('first'); });\ntest('stays', () => {});\n`,
   slow: `import { test } from 'node:test';\ntest('hangs on retry', async () => {\n  if (!(${retried})) throw new Error('first');\n  await new Promise((resolve) => setTimeout(resolve, 60000));\n});\n`,
 };
@@ -756,5 +760,66 @@ test('a test that failed on an earlier attempt with nothing skipped and passes n
   const { summary } = await report(dir, { flaky, attempt: 2 });
   const [created] = posted(state, 'POST', '/repos/o/r/issues');
   assert.equal(created?.body.title, 'flaky: steady.test.mjs › passes', summary);
+  assert.match(summary, /failed on attempt 1, then passed on attempt 2 \|/);
+});
+
+test('an issue for a file that failed to load closes after enough clean merge-group runs, and only runs where its tests passed count', async () => {
+  const dir = fixture({ steady: 'steady', half: 'half', skipped: 'skipped' });
+  const names = ['steady', 'half', 'skipped', 'absent'];
+  const state = github({
+    issues: names.map((name, index) => {
+      const path = `test/integration/${name}.test.mjs`;
+      return {
+        number: index + 1,
+        title: name,
+        labels: [{ name: 'flaky-test' }],
+        body: `Key: \`${id(path, path)}\`\n\n<!-- clean: 18 since 2026-01-01 -->`,
+      };
+    }),
+  });
+  const { flaky, sha } = await plan(dir, { event: 'merge_group' });
+  await shard(dir, { flaky, sha });
+  const now = () =>
+    state.issues.map(({ title, state: at, body }) => [
+      title,
+      at,
+      Number(/clean: (\d+) /.exec(body)[1]),
+    ]);
+  const others = names.slice(1).map((name) => [name, 'open', 18]);
+  await report(dir, { flaky, event: 'merge_group' });
+  assert.deepEqual(now(), [['steady', 'open', 19], ...others]);
+  const { log } = await report(dir, { flaky, event: 'merge_group' });
+  assert.deepEqual(now(), [['steady', 'closed', 20], ...others]);
+  assert.match(log, /flaky: closed #1 after 20 clean merge-group runs/);
+});
+
+test('a file that failed to load on an earlier attempt is filed when its tests pass on a re-run, not when they are skipped', async () => {
+  const dir = fixture({ later: 'loads-later', skipping: 'skips-later' });
+  const { flaky, sha } = await plan(dir);
+  const first = await shard(dir, { flaky, sha });
+  assert.equal(first.status, 1, first.out);
+  const list = readFileSync(join(dir, 'tmp/slicc-flaky/failed/failed-0-1.json'), 'utf8');
+  const path = 'test/integration/later.test.mjs';
+  assert.deepEqual(
+    JSON.parse(list).failed.map(({ name }) => name),
+    [path, 'test/integration/skipping.test.mjs']
+  );
+  rmSync(join(dir, 'junit'), { recursive: true, force: true });
+  rmSync(join(dir, 'tmp/slicc-flaky'), { recursive: true, force: true });
+  const again = await shard(dir, { flaky, sha, attempt: 2 });
+  assert.equal(again.status, 0, again.out);
+  const state = github({
+    artifacts: [
+      { id: 9, name: 'failed-0-1', expired: false, zip: zip([['failed-0-1.json', list]]) },
+    ],
+  });
+  const { summary } = await report(dir, { flaky, attempt: 2 });
+  const created = posted(state, 'POST', '/repos/o/r/issues').map(({ body }) => body);
+  assert.deepEqual(
+    created.map(({ title }) => title),
+    [`flaky: later.test.mjs › ${path}`],
+    summary
+  );
+  assert.ok(created[0].body.includes(`Key: \`${id(path, path)}\``), created[0].body);
   assert.match(summary, /failed on attempt 1, then passed on attempt 2 \|/);
 });

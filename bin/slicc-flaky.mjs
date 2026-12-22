@@ -246,10 +246,22 @@ export function problem(rerun, retry) {
   return ran ? '' : 'the rerun ran no test';
 }
 
-function loaded(file, retry, rerun) {
-  if (rerun.exit !== 0) return false;
-  const own = [...retry.values()].filter((test) => test.file === file).map(statusOf);
+function passes(file, tests) {
+  const own = tests.filter((test) => test.file === file).map(statusOf);
   return own.includes('pass') && !own.includes('fail');
+}
+
+function loaded(file, retry, rerun) {
+  return rerun.exit === 0 && passes(file, [...retry.values()]);
+}
+
+function passingRows(first) {
+  const tests = [...first.values()];
+  const files = [...new Set(tests.map((test) => test.file))];
+  return [
+    ...tests.filter((test) => statusOf(test) === 'pass'),
+    ...files.filter((file) => passes(file, tests)).map((file) => ({ file, name: file })),
+  ];
 }
 
 function recovered(before, after, { retry, rerun }) {
@@ -734,9 +746,9 @@ async function earlier(call, ctx, found, given) {
   const failed = await failedBefore(call, ctx);
   const flips = [];
   for (const { record, first } of found) {
-    for (const test of first.values()) {
+    for (const test of passingRows(first)) {
       const before = failed.get(key(test));
-      if (!before || statusOf(test) !== 'pass' || record.attempt <= before.from) continue;
+      if (!before || record.attempt <= before.from) continue;
       const kind = before.picked > 0 ? 'picked' : category(test, given);
       flips.push({
         ...before,
@@ -918,7 +930,7 @@ function collect(found, ctx, tests) {
   const entries = [];
   const passing = new Set();
   for (const { record, first } of found) {
-    for (const test of first.values()) if (statusOf(test) === 'pass') passing.add(key(test));
+    for (const test of passingRows(first)) passing.add(key(test));
     if (record.attempt !== ctx.attempt) continue;
     for (const entry of record.rows) {
       if (entry.kind === 'pass') continue;
