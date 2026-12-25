@@ -100,7 +100,7 @@
     }
   },
   "dependencies": {
-    "acorn": "8.19.2",
-    "amaro": "1.3.0"
+    "@swc/wasm-typescript": "1.16.31",
+    "acorn": "8.19.2"
   }
 }
