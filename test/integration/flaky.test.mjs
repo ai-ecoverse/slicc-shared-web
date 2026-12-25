@@ -164,6 +164,11 @@ const FIXTURES = {
   half: `import { test } from 'node:test';\ntest('passes', () => {});\ntest('fails', () => { throw new Error('always'); });\n`,
   skipped: `import { test } from 'node:test';\ntest('skips', { skip: true }, () => {});\n`,
   vanishes: `import { test } from 'node:test';\nif (!(${retried})) test('is gone on retry', () => { throw new Error('first'); });\ntest('stays', () => {});\n`,
+  parent: `import { test } from 'node:test';\ntest('parent', async (t) => {\n  if (!(${retried})) throw new Error('first');\n  await t.test('sub 1', () => {});\n  await t.test('sub 2', () => {});\n});\n`,
+  'parent-fails': `import { test } from 'node:test';\ntest('parent', async (t) => {\n  if (!(${retried})) throw new Error('first');\n  await t.test('sub 1', () => {});\n  await t.test('sub 2', () => { throw new Error('second'); });\n});\n`,
+  'parent-skips': `import { test } from 'node:test';\ntest('parent', async (t) => {\n  if (!(${retried})) throw new Error('first');\n  await t.test('sub 1', () => {});\n  await t.test('sub 2', { skip: true }, () => {});\n});\n`,
+  'parent-late': `import { test } from 'node:test';\ntest('parent', async (t) => {\n  if (!(${retried})) throw new Error('first');\n  await t.test('sub 1', () => {});\n  throw new Error('late');\n});\n`,
+  'parent-gone': `import { test } from 'node:test';\ntest('parent', async (t) => {\n  if (!(${retried})) await t.test('sub', () => { throw new Error('first'); });\n  else await t.test('sub 2', () => {});\n});\n`,
   slow: `import { test } from 'node:test';\ntest('hangs on retry', async () => {\n  if (!(${retried})) throw new Error('first');\n  await new Promise((resolve) => setTimeout(resolve, 60000));\n});\n`,
 };
 
@@ -532,6 +537,45 @@ test('a named test missing on the retry stays a failure and says so', async () =
   const { summary } = await report(dir, { flaky });
   assert.match(summary, /› is gone on retry \| 0 \| failed, then missing on the retry \|/);
   assert.equal(posted(state, 'POST', '/repos/o/r/issues').length, 0);
+});
+
+const PARENT = id('test/integration/parent.test.mjs', 'parent');
+
+test('a test that failed before its subtests started and passes with them on the retry is a flip', async () => {
+  const dir = fixture({ parent: 'parent' });
+  const state = github();
+  const { flaky, sha } = await plan(dir);
+  const run = await shard(dir, { flaky, sha });
+  assert.equal(run.status, 1, run.out);
+  assert.equal(rowOf(dir, 'parent').kind, 'new', run.out);
+  const { summary } = await report(dir, { flaky });
+  assert.deepEqual(
+    posted(state, 'POST', '/repos/o/r/issues').map((call) => call.body.title),
+    ['flaky: parent.test.mjs › parent'],
+    summary
+  );
+  const known = JSON.stringify({ known: { [PARENT]: { issue: 8, commit: null } }, changed: [] });
+  const again = await shard(dir, { flaky: known });
+  assert.equal(again.status, 0, again.out);
+  const gate = await integration(dir, { flaky: known });
+  assert.equal(gate.status, 0, gate.out);
+});
+
+test('a test that failed before its subtests started stays a failure unless it passes with all of them on the retry', async () => {
+  const flaky = JSON.stringify({ known: { [PARENT]: { issue: 8, commit: null } }, changed: [] });
+  for (const [name, exit] of [
+    ['parent-fails', 1],
+    ['parent-skips', 0],
+    ['parent-late', 1],
+    ['parent-gone', 0],
+  ]) {
+    const dir = fixture({ parent: name });
+    const run = await shard(dir, { flaky });
+    assert.equal(run.status, 1, `${name}: ${run.out}`);
+    assert.equal(record(dir).rerun.exit, exit, `${name}: ${run.out}`);
+    assert.equal(rowOf(dir, 'parent').kind, 'failure', `${name}: ${run.out}`);
+    assert.equal((await integration(dir, { flaky })).status, 1, name);
+  }
 });
 
 test('more failing files than flaky-retry are not rerun', async () => {
