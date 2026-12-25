@@ -264,11 +264,19 @@ function passingRows(first) {
   ];
 }
 
+function passesBelow(path, { leaves }) {
+  const below = [...leaves].filter(([leaf]) => leaf.startsWith(`${path} › `));
+  return !leaves.has(path) && below.length > 0 && below.every(([, status]) => status === 'pass');
+}
+
 function recovered(before, after, { retry, rerun }) {
   if (!after) return before.name === before.file && loaded(before.file, retry, rerun);
   if (statusOf(after) === 'fail') return false;
   return [...before.leaves].every(
-    ([path, status]) => status !== 'fail' || after.leaves.get(path) === 'pass'
+    ([path, status]) =>
+      status !== 'fail' ||
+      after.leaves.get(path) === 'pass' ||
+      (rerun.exit === 0 && passesBelow(path, after))
   );
 }
 
