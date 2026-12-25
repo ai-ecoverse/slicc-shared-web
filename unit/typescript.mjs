@@ -21,7 +21,7 @@ export function compile(source, filename) {
   } catch (error) {
     if (error.code !== 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') throw error;
   }
-  const { transformSync } = require('amaro');
+  const { transformSync } = require('@swc/wasm-typescript');
   const { code, map } = transformSync(source, { mode: 'transform', sourceMap: true, filename });
   return { code, map: { ...JSON.parse(map), sourcesContent: [source] } };
 }
