@@ -131,6 +131,11 @@
       "platformAutomerge": false
     },
     {
+      "description": "semantic-release stays below 26.0.3 for now: 26.0.3 only moves its plugins from beta to their final versions, but Renovate cannot write the lockfile for it (npm refuses a package that semantic-release brings along, EALLOWREMOTE), and a plain npm install repairs the lockfile without @semantic-release/commit-analyzer, so CI stays green and the next release job fails. 26.0.2 releases fine. Remove this rule once Renovate can write that lockfile by itself.",
+      "matchPackageNames": ["semantic-release"],
+      "allowedVersions": "<26.0.3"
+    },
+    {
       "description": "Packages carried with a patch-package patch. A bump orphans the version-pinned patch, so group them and never automerge.",
       "matchPackageNames": ["@zenfs/core", "@zenfs/dom"],
       "groupName": "patched dependencies",
