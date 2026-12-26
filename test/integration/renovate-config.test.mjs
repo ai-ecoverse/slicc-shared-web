@@ -89,23 +89,35 @@ test('a repo that extends the preset is never offered @biomejs/biome 2.6.0 or 2.
   assert.deepEqual(await offered(consumer, '@biomejs/biome', Object.keys(cases)), cases);
 });
 
-test('the semantic-release hold is lifted: a repo that extends the preset is offered semantic-release 26 and plugin majors', async () => {
+test('semantic-release stays below 26.0.3: a repo that extends the preset is offered 26.0.2 but not 26.0.3 or later, and the plugin majors are still offered', async () => {
   const preset = JSON.parse(await readFile(join(repo, 'default.json'), 'utf8'));
   const matching = (name) =>
     preset.packageRules.filter((r) => r.matchPackageNames?.some((p) => matchesGlob(name, p)));
+  const holds = matching('semantic-release').filter((r) => 'allowedVersions' in r);
+  assert.equal(holds.length, 1);
+  assert.equal(holds[0].allowedVersions, '<26.0.3');
+  for (const phrase of [
+    'EALLOWREMOTE',
+    '@semantic-release/commit-analyzer',
+    'Remove this rule once',
+  ])
+    assert.ok(holds[0].description.includes(phrase), phrase);
   assert.equal(
-    matching('semantic-release').some((r) => 'allowedVersions' in r),
-    false
-  );
-  assert.equal(
-    matching('@semantic-release/npm').some((r) => r.enabled === false),
+    matching('@semantic-release/npm').some((r) => 'allowedVersions' in r || r.enabled === false),
     false
   );
   const consumer = join(dir, 'semantic-release-consumer.json');
   await writeFile(consumer, JSON.stringify({ extends: ['github>ai-ecoverse/slicc-shared-web'] }));
-  assert.deepEqual(await offered(consumer, 'semantic-release', ['25.0.9:26.0.0']), {
-    '25.0.9:26.0.0': true,
-  });
+  const held = {
+    '25.0.9:26.0.2': true,
+    '26.0.0:26.0.2': true,
+    '26.0.2:26.0.3': false,
+    '26.0.2:26.0.4': false,
+    '26.0.2:26.1.0': false,
+    '26.0.2:27.0.0': false,
+    '25.0.9:25.0.10': true,
+  };
+  assert.deepEqual(await offered(consumer, 'semantic-release', Object.keys(held)), held);
   const cases = { '13.1.5:14.0.0': true, '13.1.5:13.2.0': true, '13.1.5:13.1.6': true };
   assert.deepEqual(await offered(consumer, '@semantic-release/npm', Object.keys(cases)), cases);
 });
