@@ -83,7 +83,7 @@ To run Windows tests:
       windows-test: npm run test:windows
 ```
 
-**Flaky tests.** With `flaky-retry` above 0, a shard reruns its failing files once. A test that fails, then passes only gets excused if an open `flaky-test` issue already knows it from another commit. The `flaky` job files and closes those issues. Test files matching `strict-tests` (guard and security tests by default) are never excused.
+**Flaky tests.** With `flaky-retry` above 0, a shard reruns its failing files once. A test that fails, then passes only gets excused if an open `flaky-test` issue already knows it from another commit. The `flaky` job files and closes those issues. With `flaky-excuse-first`, the first flip is excused too, and still gets a `flaky-test` issue. Test files matching `strict-tests` (guard and security tests by default), and test files the pull request changes, are never excused.
 
 **Test model.** The pipeline learns which tests ever catch anything. With `test-model: select`, a pull request skips tests with no real failure in `test-model-window` days, except a random `test-model-sample` and anything it changes. `prune` also opens a weekly pull request that removes such test files. The merge queue always runs every test. A re-run (a run attempt above 1, "Re-run failed jobs" included, which reuses its pick) skips no test in the shards it runs. A repo in `select` or `prune` mode keeps its tests order-independent.
 
@@ -128,6 +128,7 @@ The inputs people set most:
 | `review-prompt` | none | added to the reviewers' shared prompt |
 | `review-renovate` | none | Renovate groups that get a review |
 | `flaky-retry` | `0` | failing files a shard may rerun |
+| `flaky-excuse-first` | `false` | whether a test's first flip is excused too |
 | `strict-tests` | guard and security tests | files whose flakes are never excused |
 | `test-model` | `build` | `off`, `build` (learn only), `select` or `prune` |
 | `test-model-sample` | `0.1` | share of skippable tests still run |
