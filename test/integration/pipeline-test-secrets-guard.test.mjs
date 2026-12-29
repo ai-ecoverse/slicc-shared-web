@@ -83,6 +83,7 @@ const today = {
   STAGING_URL: '${{ needs.deploy.outputs.url }}',
   SLICC_ARTIFACTS: "${{ inputs.artifacts != '' && format('{0}/artifacts', runner.temp) || '' }}",
   FLAKY_RETRY: '${{ inputs.flaky-retry }}',
+  FLAKY_EXCUSE_FIRST: '${{ inputs.flaky-excuse-first }}',
   FLAKY: '${{ needs.plan.outputs.flaky }}',
   STRICT: '${{ inputs.strict-tests }}',
   SHA: '${{ github.event.pull_request.head.sha || github.sha }}',

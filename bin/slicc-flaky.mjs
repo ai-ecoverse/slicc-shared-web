@@ -208,9 +208,13 @@ export function globs(text) {
 export function lint(text) {
   try {
     const parsed = JSON.parse(text || 'null');
-    return { known: parsed?.known ?? {}, changed: parsed?.changed ?? [] };
+    return {
+      known: parsed?.known ?? {},
+      changed: parsed?.changed ?? [],
+      planned: Array.isArray(parsed?.changed),
+    };
   } catch {
-    return { known: {}, changed: [] };
+    return { known: {}, changed: [], planned: false };
   }
 }
 
@@ -295,7 +299,8 @@ function row(before, after, { broken, retry, rerun, rules }) {
   if (base.first === 'fail') {
     if (broken || !recovered(before, after, { retry, rerun })) return { ...base, kind: 'failure' };
     const kind = category(test, rules);
-    return { ...base, kind, excused: kind === 'known', issue: rules.known[base.key]?.issue };
+    const excused = kind === 'known' || (kind === 'new' && Boolean(rules.excuseFirst));
+    return { ...base, kind, excused, issue: rules.known[base.key]?.issue };
   }
   if (base.retry !== 'fail') return { ...base, kind: 'pass' };
   if (base.first !== 'pass') return { ...base, kind: 'failure' };
@@ -342,6 +347,7 @@ function describe(entry, reason) {
     return 'strict row flipped: failed, then passed on retry, so it stays red';
   if (entry.kind === 'changed')
     return "this PR's test is nondeterministic: it flipped, and the PR changes its file";
+  if (entry.excused) return 'first flip, passed on retry';
   return 'first flip: failed, then passed on retry, so it stays red until it flips on another commit too';
 }
 
@@ -433,10 +439,11 @@ function context(env) {
 }
 
 function rules(env, tests) {
-  const { known, changed } = lint(env.FLAKY);
+  const { known, changed, planned } = lint(env.FLAKY);
   return {
     known,
     changed,
+    excuseFirst: planned && env.FLAKY_EXCUSE_FIRST === 'true',
     strict: globs(env.STRICT),
     sha: env.SHA || env.GITHUB_SHA || '',
     tests,
@@ -480,6 +487,19 @@ function announce(entries, reason) {
     if (entry.excused) console.log(`::notice title=Flaky::${line}`);
     else console.log(`::error title=Flaky::${line}`);
   }
+}
+
+function excusedBy(rows) {
+  const names = (kind) =>
+    rows
+      .filter((entry) => entry.excused && entry.kind === kind)
+      .map((entry) => (entry.issue ? `#${entry.issue}` : entry.key));
+  return { known: names('known'), first: names('new') };
+}
+
+function tally(noun, names) {
+  if (names.length === 0) return '';
+  return `${names.length} ${noun}${names.length === 1 ? '' : 's'} passed on retry (${names.join(', ')})`;
 }
 
 export async function retry(env = process.env) {
@@ -556,12 +576,10 @@ export async function retry(env = process.env) {
       `${JSON.stringify({ ...rest, failed }, null, 2)}\n`
     );
   }
-  const passed = record.rows.filter((entry) => entry.excused);
   if (record.ok) {
-    const issues = passed.map((entry) => (entry.issue ? `#${entry.issue}` : entry.key)).join(', ');
-    console.log(
-      `flaky: shard ${shard}: PASS, ${passed.length} known flake${passed.length === 1 ? '' : 's'} passed on retry (${issues})`
-    );
+    const { known, first: flipped } = excusedBy(record.rows);
+    const passed = [tally('known flake', known), tally('first flip', flipped)].filter(Boolean);
+    console.log(`flaky: shard ${shard}: PASS, ${passed.join(', ')}`);
     return 0;
   }
   console.log(`flaky: shard ${shard}: FAIL`);
@@ -593,12 +611,15 @@ export function verdict(env = process.env, dir = 'junit') {
     if (covered.has(report) || report.endsWith('.retry.xml')) continue;
     for (const test of load([report]).values()) failed += test.failed;
   }
-  const known = passed.map((entry) => (entry.issue ? `#${entry.issue}` : entry.key));
+  const { known, first: flipped } = excusedBy(passed);
   const out = join(env.RUNNER_TEMP, 'slicc-flaky');
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'verdict.json'), `${JSON.stringify({ failed, known })}\n`);
+  writeFileSync(
+    join(out, 'verdict.json'),
+    `${JSON.stringify({ failed, known, first: flipped })}\n`
+  );
   console.log(
-    `flaky: verdict: ${failed} failing tests left, ${known.length} known flakes passed on retry${known.length ? ` (${known.join(', ')})` : ''}`
+    `flaky: verdict: ${failed} failing tests left, ${known.length} known flakes passed on retry${known.length ? ` (${known.join(', ')})` : ''}${flipped.length ? `, ${tally('first flip', flipped)}` : ''}`
   );
   return 0;
 }

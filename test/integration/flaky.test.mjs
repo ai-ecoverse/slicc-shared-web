@@ -195,7 +195,7 @@ function fixture(files) {
   return dir;
 }
 
-async function plan(dir, { event = 'pull_request' } = {}) {
+async function plan(dir, { event = 'pull_request', baseSha = '' } = {}) {
   const head = await sh('git rev-parse HEAD', dir, base());
   const sha = head.out.trim();
   await sh('git remote add origin "$PWD"', dir, base());
@@ -208,6 +208,7 @@ async function plan(dir, { event = 'pull_request' } = {}) {
     GITHUB_REPOSITORY: 'o/r',
     GITHUB_EVENT_NAME: event,
     GITHUB_SHA: sha,
+    BASE: baseSha,
     SHA: sha,
     GITHUB_OUTPUT: output,
   });
@@ -226,6 +227,7 @@ async function shard(
     test: command = 'node --test test/integration/*.test.mjs',
     pick = '',
     attempt = 1,
+    excuse = false,
   } = {}
 ) {
   const files = testFiles(dir);
@@ -238,6 +240,7 @@ async function shard(
     SHARD: '0',
     EXTRA_NODE_OPTIONS: '',
     FLAKY_RETRY: String(retry),
+    FLAKY_EXCUSE_FIRST: String(excuse),
     FLAKY: flaky,
     STRICT: '**/*guard*.test.*\n**/*security*.test.*\n',
     SHA: sha,
@@ -249,7 +252,7 @@ async function shard(
   });
 }
 
-async function integration(dir, { flaky = '', sha = 'cafe' } = {}) {
+async function integration(dir, { flaky = '', sha = 'cafe', excuse = false } = {}) {
   const work = join(dir, 'tmp/integration');
   rmSync(work, { recursive: true, force: true });
   mkdirSync(join(work, 'junit'), { recursive: true });
@@ -258,6 +261,7 @@ async function integration(dir, { flaky = '', sha = 'cafe' } = {}) {
     ...base(),
     RUNNER_TEMP: join(dir, 'tmp'),
     FLAKY: flaky,
+    FLAKY_EXCUSE_FIRST: String(excuse),
     STRICT: '**/*guard*.test.*',
     SHA: sha,
     FILES: JSON.stringify(testFiles(dir)),
@@ -276,7 +280,7 @@ async function integration(dir, { flaky = '', sha = 'cafe' } = {}) {
 
 async function report(
   dir,
-  { flaky = '', event = 'pull_request', branch = 'feature', attempt = 1 } = {}
+  { flaky = '', event = 'pull_request', branch = 'feature', attempt = 1, excuse = false } = {}
 ) {
   const summary = join(dir, 'tmp/summary.md');
   const run = await sh(step('flaky', 'name: Flaky report'), dir, {
@@ -292,6 +296,7 @@ async function report(
     GITHUB_HEAD_REF: branch,
     GITHUB_STEP_SUMMARY: summary,
     FLAKY: flaky,
+    FLAKY_EXCUSE_FIRST: String(excuse),
     STRICT: '**/*guard*.test.*',
     QUIET: 'probe/**',
     CLOSE_AFTER: '20',
@@ -305,6 +310,137 @@ async function report(
 const record = (dir) => JSON.parse(readFileSync(join(dir, 'junit/0.flaky.json'), 'utf8'));
 const posted = (state, method, path) =>
   state.calls.filter((call) => call.method === method && call.path === path);
+
+const FLIP = 'test/integration/flip.test.mjs';
+const flipKey = id(FLIP, 'flips on its first try');
+
+async function planned(dir, event) {
+  const parent = await sh('git rev-parse HEAD^', dir, base());
+  return plan(dir, { event, baseSha: parent.out.trim() });
+}
+
+function envOf(jobName, marker) {
+  const found = job(jobName)
+    .split(/\n(?= {6}- )/)
+    .filter((body) => body.includes(marker));
+  assert.ok(found.length > 0, `no step with ${marker} in ${jobName}`);
+  return found.map((body) => /^ {10}FLAKY_EXCUSE_FIRST: (.+)$/m.exec(body)?.[1]);
+}
+
+test('flaky-excuse-first is a boolean input that is off by default and reaches the retry, the verdict and the report', () => {
+  assert.match(text, /\n {6}flaky-excuse-first:\n {8}type: boolean\n {8}default: false\n/);
+  const input = '${{ inputs.flaky-excuse-first }}';
+  assert.deepEqual(envOf('test', 'name: Integration tests'), [input, input]);
+  assert.deepEqual(envOf('integration', 'name: Flaky verdict'), [input]);
+  assert.deepEqual(envOf('flaky', 'name: Flaky report'), [input]);
+});
+
+for (const event of ['pull_request', 'merge_group']) {
+  test(`with flaky-excuse-first, a first flip passes and is filed as new on ${event}`, async () => {
+    const dir = fixture({ flip: 'flip', steady: 'steady' });
+    const state = github();
+    const { flaky, sha } = await planned(dir, event);
+    const run = await shard(dir, { flaky, sha, excuse: true });
+    assert.equal(run.status, 0, run.out);
+    assert.match(
+      run.out,
+      /::notice title=Flaky::test\/integration\/flip\.test\.mjs › flips on its first try: first flip, passed on retry\n/
+    );
+    assert.ok(
+      run.out.includes(`flaky: shard 0: PASS, 1 first flip passed on retry (${flipKey})\n`),
+      run.out
+    );
+    const gate = await integration(dir, { flaky, sha, excuse: true });
+    assert.equal(gate.status, 0, gate.out);
+    assert.ok(
+      gate.out.includes(`on exactly one shard, 1 first flip passed on retry (${flipKey})\n`),
+      gate.out
+    );
+    const { summary } = await report(dir, { flaky, event, excuse: true });
+    const [created] = posted(state, 'POST', '/repos/o/r/issues');
+    assert.equal(created?.body.title, 'flaky: flip.test.mjs › flips on its first try', summary);
+    assert.deepEqual(created.body.labels, ['flaky-test', 'new']);
+    assert.ok(created.body.body.includes(`Key: \`${flipKey}\``), created.body.body);
+    assert.match(
+      summary,
+      /› flips on its first try \| 0 \| first flip, passed on retry \| #100 \(new\) \|/
+    );
+  });
+
+  test(`with flaky-excuse-first, a first flip in a file the change touches stays red on ${event}`, async () => {
+    const dir = fixture({ steady: 'steady' });
+    writeFileSync(join(dir, FLIP), FIXTURES.flip);
+    commitAll(dir, 'the PR adds a racy test');
+    const state = github();
+    const { flaky, sha } = await planned(dir, event);
+    assert.deepEqual(JSON.parse(flaky).changed, [FLIP]);
+    const run = await shard(dir, { flaky, sha, excuse: true });
+    assert.equal(run.status, 1, run.out);
+    assert.equal(record(dir).rows[0].kind, 'changed');
+    assert.equal((await integration(dir, { flaky, sha, excuse: true })).status, 1);
+    await report(dir, { flaky, event, excuse: true });
+    assert.equal(posted(state, 'POST', '/repos/o/r/issues').length, 0);
+  });
+
+  test(`with flaky-excuse-first, a first flip of a strict row stays red and is filed on ${event}`, async () => {
+    const dir = fixture({ 'guard-flip': 'flip', steady: 'steady' });
+    const state = github();
+    const { flaky, sha } = await planned(dir, event);
+    const run = await shard(dir, { flaky, sha, excuse: true });
+    assert.equal(run.status, 1, run.out);
+    assert.equal(record(dir).rows[0].kind, 'strict');
+    assert.equal((await integration(dir, { flaky, sha, excuse: true })).status, 1);
+    await report(dir, { flaky, event, excuse: true });
+    const [created] = posted(state, 'POST', '/repos/o/r/issues');
+    assert.deepEqual(created?.body.labels, ['flaky-test', 'new', 'guard']);
+  });
+}
+
+test('without flaky-excuse-first, a first flip in the merge queue stays red', async () => {
+  const dir = fixture({ flip: 'flip', steady: 'steady' });
+  github();
+  const { flaky, sha } = await planned(dir, 'merge_group');
+  assert.deepEqual(JSON.parse(flaky).changed, []);
+  assert.equal((await shard(dir, { flaky, sha })).status, 1);
+  assert.equal((await integration(dir, { flaky, sha })).status, 1);
+});
+
+test('with flaky-excuse-first, a known flake is excused as before, and named apart from a first flip', async () => {
+  const dir = fixture({ flip: 'flip', 'tailscale-websocket': 'loads' });
+  const flaky = JSON.stringify({ known: { [flipKey]: { issue: 7, commit: null } }, changed: [] });
+  const run = await shard(dir, { flaky, excuse: true });
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /flips on its first try: known flake #7, passed on retry\n/);
+  const passed = `1 known flake passed on retry (#7), 1 first flip passed on retry (${loadsKey})\n`;
+  assert.ok(run.out.includes(`flaky: shard 0: PASS, ${passed}`), run.out);
+  const gate = await integration(dir, { flaky, excuse: true });
+  assert.equal(gate.status, 0, gate.out);
+  assert.ok(gate.out.includes(`on exactly one shard, ${passed}`), gate.out);
+});
+
+test('with flaky-excuse-first, a test that fails twice stays red beside a first flip', async () => {
+  const dir = fixture({ half: 'half', flip: 'flip' });
+  github();
+  const { flaky, sha } = await plan(dir);
+  const run = await shard(dir, { flaky, sha, excuse: true });
+  assert.equal(run.status, 1, run.out);
+  assert.match(run.out, /› fails: failed twice\n/);
+  const gate = await integration(dir, { flaky, sha, excuse: true });
+  assert.equal(gate.status, 1, gate.out);
+  assert.doesNotMatch(gate.out, /first flip/);
+});
+
+test("with flaky-excuse-first, a first flip stays red when plan can't tell which files the change touches", async () => {
+  const dir = fixture({ steady: 'steady' });
+  writeFileSync(join(dir, FLIP), FIXTURES.flip);
+  commitAll(dir, 'the PR adds a racy test');
+  github({ refuse: true });
+  const { flaky, sha } = await plan(dir);
+  assert.equal(flaky, '');
+  const run = await shard(dir, { flaky, sha, excuse: true });
+  assert.equal(run.status, 1, run.out);
+  assert.equal((await integration(dir, { flaky, sha, excuse: true })).status, 1);
+});
 
 test('a first flip of an unknown, non-strict test stays red and is filed as new', async () => {
   const dir = fixture({ flip: 'flip', steady: 'steady' });
