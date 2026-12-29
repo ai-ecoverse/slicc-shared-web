@@ -82,6 +82,7 @@ function gate(env, findings = {}) {
       FORK: 'false',
       INTEGRATION: 'success',
       LINT: 'success',
+      REVIEWERS: '["claude","codex"]',
       ...env,
     },
   });

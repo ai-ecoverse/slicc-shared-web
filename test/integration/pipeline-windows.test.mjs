@@ -63,7 +63,7 @@ test('the windows job runs only with windows-test set, on windows-latest, read-o
   assert.doesNotMatch(windows, /secrets\./);
   assert.match(windows, /persist-credentials: false/);
   assert.match(windows, /node-version: \$\{\{ inputs\.node-version \}\}/);
-  assert.ok(windows.indexOf('- run: npm ci') < windows.indexOf('- name: Windows tests'));
+  assert.ok(windows.indexOf('- name: Install') < windows.indexOf('- name: Windows tests'));
 });
 
 test('the windows job runs windows-test as a PowerShell command that stops at a failing program', () => {

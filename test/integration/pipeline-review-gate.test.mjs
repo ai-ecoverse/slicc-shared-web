@@ -93,6 +93,7 @@ function check(env) {
       FORK: 'false',
       INTEGRATION: 'success',
       LINT: 'success',
+      REVIEWERS: '["claude","codex"]',
       ...env,
     },
   });
@@ -109,6 +110,7 @@ test('the final gate reads no private output', () => {
     'LINT',
     'PLAN',
     'REVIEW',
+    'REVIEWERS',
     'SKIP',
   ]);
   assert.equal(final.env.LINT, '${{ needs.lint.result }}');

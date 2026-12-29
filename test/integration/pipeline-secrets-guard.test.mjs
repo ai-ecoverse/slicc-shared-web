@@ -331,7 +331,7 @@ const classes = {
   'lint › actions/checkout': 'pipeline',
   'lint › node': 'pipeline',
   'lint › actions/setup-node': 'pipeline',
-  'lint › npm ci': 'pr',
+  'lint › Install': 'pr',
   'lint › Lint': 'pr',
   'plan › bedrock': 'pipeline',
   'plan › checkout': 'pipeline',
@@ -346,6 +346,7 @@ const classes = {
   'plan › actions/upload-artifact': 'pipeline',
   'plan › split': 'pipeline',
   'plan › bots': 'pipeline',
+  'plan › reviewers': 'pipeline',
   'plan › review': 'pipeline',
   'plan › unchanged': 'pipeline',
   'plan › flaky': 'pipeline',
@@ -354,7 +355,7 @@ const classes = {
   'deploy › actions/checkout': 'pipeline',
   'deploy › node': 'pipeline',
   'deploy › actions/setup-node': 'pipeline',
-  'deploy › npm ci': 'pr',
+  'deploy › Install': 'pr',
   'deploy › Deploy to staging': 'pr',
   'deploy › Publish the environment url': 'pipeline',
   'test › checkout': 'pipeline',
@@ -363,7 +364,7 @@ const classes = {
   'test › node': 'pipeline',
   'test › actions/setup-node': 'pipeline',
   'test › downloads': 'pipeline',
-  'test › npm ci': 'pr',
+  'test › Install': 'pr',
   'test › actions/cache/restore': 'pipeline',
   'test › actions/download-artifact': 'pipeline',
   'test › actions/download-artifact #2': 'pipeline',
@@ -381,7 +382,7 @@ const classes = {
   'windows › actions/checkout': 'pipeline',
   'windows › node': 'pipeline',
   'windows › actions/setup-node': 'pipeline',
-  'windows › npm ci': 'pr',
+  'windows › Install': 'pr',
   'windows › Windows tests': 'pr',
   'integration › actions/download-artifact': 'pipeline',
   'integration › actions/download-artifact #2': 'pipeline',
@@ -412,7 +413,7 @@ const classes = {
   'reviewer › actions/checkout #2': 'pipeline',
   'reviewer › node': 'pipeline',
   'reviewer › actions/setup-node': 'pipeline',
-  'reviewer › npm ci': 'pr',
+  'reviewer › Install': 'pr',
   'reviewer › actions/download-artifact': 'pipeline',
   'reviewer › actions/download-artifact #2': 'pipeline',
   'reviewer › actions/download-artifact #3': 'pipeline',
@@ -452,7 +453,7 @@ const classes = {
   'release › actions/checkout': 'pipeline',
   'release › node': 'pipeline',
   'release › actions/setup-node': 'pipeline',
-  'release › npm ci': 'pr',
+  'release › Install': 'pr',
   'release › semantic-release': 'pr',
   'release › released': 'pipeline',
   'release › attest': 'pipeline',
@@ -498,11 +499,11 @@ test('no step that reads a secret follows a step that runs pull request or calle
   );
   for (const [key, kind] of Object.entries(classes))
     assert.ok(['pr', 'pipeline'].includes(kind), key);
-  for (const key of ['lint › npm ci', 'deploy › npm ci', 'test › npm ci', 'release › npm ci'])
+  for (const key of ['lint › Install', 'deploy › Install', 'test › Install', 'release › Install'])
     assert.equal(classes[key], 'pr', key);
   for (const { key, step } of keyed)
     if (
-      /\bnpm ci\b|\bnpx semantic-release\b|\$\{\{ inputs\.(lint|deploy|test|windows-test|review-browser|after-release) \}\}/.test(
+      /-c "\$INSTALL"|Invoke-Expression \$env:INSTALL|\bnpx semantic-release\b|\$\{\{ inputs\.(lint|deploy|test|windows-test|review-browser|after-release) \}\}/.test(
         step.raw
       )
     )
@@ -532,7 +533,7 @@ test('no step that reads a secret follows a step that runs pull request or calle
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
   assert.match(
     readme,
-    /The reviewers run the pull request's code \(`npm ci`, `review-browser`\) in the job that then hands the Bedrock token to the agents, so a pull request's code can read the token\. That is accepted/
+    /The reviewers run the pull request's code \(`install`, `review-browser`\) in the job that then hands the Bedrock token to the agents, so a pull request's code can read the token\. That is accepted/
   );
 });
 

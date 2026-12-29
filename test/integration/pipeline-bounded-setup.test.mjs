@@ -118,7 +118,7 @@ test('setup-node with the npm cache and every cache restore give up on a stalled
     for (const step of steps(name)) {
       const restores =
         step.uses?.startsWith('actions/cache/restore@') ||
-        (step.uses?.startsWith('actions/setup-node@') && step.with.cache === 'npm');
+        (step.uses?.startsWith('actions/setup-node@') && step.with.cache);
       if (!restores) continue;
       assert.equal(
         step.env.SEGMENT_DOWNLOAD_TIMEOUT_MINS,

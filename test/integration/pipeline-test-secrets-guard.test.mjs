@@ -262,7 +262,7 @@ const context = (event, value, fork = false) => ({
         ? { pull_request: { head: { repo: { full_name: fork ? 'fork/repo' : 'owner/repo' } } } }
         : {},
   },
-  inputs: { 'test-secrets': value },
+  inputs: { test: 'npm test', 'test-secrets': value },
   failed: false,
 });
 

@@ -96,6 +96,7 @@ async function post(findings) {
         ISSUES_TOKEN: '',
         R2_BASE: '',
         PR: '7',
+        REVIEWERS: '["claude","codex"]',
         SHA: sha,
         RUN_URL: runUrl,
       },

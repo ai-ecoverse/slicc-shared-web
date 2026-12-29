@@ -73,7 +73,7 @@ What runs:
 - **Deploy** to the `staging` environment on pull requests, when `deploy` is set. The command writes `url=<staging URL>` to `$GITHUB_OUTPUT`, and the tests and reviewers get it as `STAGING_URL`.
 - **Integration tests** on pull requests and in the merge queue. They run in Chrome for Testing, split across shards by past timings. A push to `main` caches each Chrome version, so later runs restore it instead of downloading it. `integration` passes only when every shard passed and at least one test ran.
 - **Windows tests** with `windows-test`, on `windows-latest`, as a PowerShell command. `integration` then requires them too.
-- **Reviews** on pull requests: Claude and Codex, on Amazon Bedrock, review the change against a shared bar (security, data loss, crashes, common-path regressions, behaviour changes without a test). `ci / review` passes when both approve. See [which pull requests get a review](#which-pull-requests-get-a-review).
+- **Reviews** on pull requests: Claude and Codex, on Amazon Bedrock, review the change against a shared bar (security, data loss, crashes, common-path regressions, behaviour changes without a test). `ci / review` passes when both approve, or every one `reviewers` names. See [which pull requests get a review](#which-pull-requests-get-a-review).
 - **Release** on a push to `main`: `semantic-release`, after lint. npm trusted publishing names the caller's file (`ci.yml`) as `fledgling.workflow` in `package.json`. With `attest`, the release attests build provenance and attaches the Sigstore bundle to the GitHub release.
 
 To run Windows tests:
@@ -106,7 +106,7 @@ What you can rely on:
 - Names that would change the shell, Node, npm, git or the runner (`PATH`, `NODE_OPTIONS`, `GITHUB_*`, …) are refused.
 - The log masks secret values, but `junit/`, `coverage/` and `artifacts/` are uploaded as they are, so a test must not write a secret there.
 - Pull requests from forks are not supported: GitHub gives them no secrets, so `ci / review` stays red. Open the change again from a branch in the repo.
-- The reviewers run the pull request's code (`npm ci`, `review-browser`) in the job that then hands the Bedrock token to the agents, so a pull request's code can read the token. That is accepted: a branch in the repo needs write access, and forks get no token.
+- The reviewers run the pull request's code (`install`, `review-browser`) in the job that then hands the Bedrock token to the agents, so a pull request's code can read the token. That is accepted: a branch in the repo needs write access, and forks get no token.
 - Security findings from the reviewers stay in the review and are never filed as issues.
 
 The inputs people set most:
@@ -115,6 +115,7 @@ The inputs people set most:
 |---|---|---|
 | `node-version` | `24` | every job but `release` |
 | `release-node-version` | `>=26.13.0 <27` | `release` alone, since semantic-release 26 needs Node 26.13 or newer |
+| `install` | `npm ci` | the command that installs dependencies, in every job that needs them; empty installs none, [below](#repos-without-npm) |
 | `runs-on` | `cloud-run-job` | the heavy jobs; `light-runs-on` (`ubuntu-latest`) the quick ones |
 | `test-glob` | `test/integration/**/*.test.mjs` | the files to split into shards |
 | `shards` | `4` | or set `shard-target-minutes` to size them by time |
@@ -122,6 +123,8 @@ The inputs people set most:
 | `test-solo` | none | globs, one per line, of files your `test` command runs alone after the others (for example in a second `node --test` at concurrency 1), so the split adds their whole time to their shard |
 | `windows-test` | none | a `pwsh` command that `integration` then requires |
 | `test-secrets`, `deploy-secrets`, `release-secrets` | none | names for the numbered secrets |
+| `reviewers` | `claude, codex` | who reviews, one or both |
+| `review-browsers` | `true` | whether the reviewers get four running browsers |
 | `review-prompt` | none | added to the reviewers' shared prompt |
 | `review-renovate` | none | Renovate groups that get a review |
 | `flaky-retry` | `0` | failing files a shard may rerun |
@@ -134,6 +137,24 @@ The inputs people set most:
 | `test-model-always` | none | test files never skipped or removed |
 
 The rest, with types and defaults, are in the `workflow_call` block of [`pipeline.yml`](.github/workflows/pipeline.yml).
+
+### Repos without npm
+
+`install` names the command for another package manager, for example `npx --yes pnpm@12.30.1 install --frozen-lockfile`. Only `npm ci` uses setup-node's npm cache. The reviewers' base checkout runs the same command.
+
+With `test: ''` no tests run, so set `require-tests: false` too. The shard then installs neither dependencies nor Chrome. A repo that has its own CI and only wants a review from Claude calls the pipeline like this:
+
+```yaml
+    with:
+      install: ''
+      lint: ''
+      test: ''
+      shards: 1
+      require-tests: false
+      test-model: 'off'
+      reviewers: claude
+      review-browsers: false
+```
 
 ### Which pull requests get a review
 

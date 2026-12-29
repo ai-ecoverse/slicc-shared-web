@@ -91,7 +91,10 @@ function resolve(chrome, extra = {}) {
 test('plan resolves the chrome input to a full Chrome for Testing version with the one small request slicc-cdp makes, and never downloads a zip', () => {
   const plan = steps('plan');
   const step = named(plan, 'chrome');
-  assert.equal(step.if, "github.event_name != 'push'");
+  assert.equal(
+    step.if,
+    "github.event_name != 'push' && (inputs.test != '' || inputs.review-browsers)"
+  );
   assert.equal(step.env.CHROME, '${{ inputs.chrome }}');
   assert.match(job('plan'), /\n {6}chrome: \$\{\{ steps\.chrome\.outputs\.version \}\}\n/);
   assert.ok(
@@ -153,7 +156,8 @@ test('every job that runs install-browser restores the browser first, keyed by t
         ? '${{ steps.chrome.outputs.version }}'
         : '${{ needs.plan.outputs.chrome }}';
     assert.equal(keyStep.env.VERSION, version, name);
-    assert.equal(keyStep.if, `${version.slice(4, -3)} != ''`, name);
+    const used = { test: " && inputs.test != ''", reviewer: ' && inputs.review-browsers' };
+    assert.equal(keyStep.if, `${version.slice(4, -3)} != ''${used[name] ?? ''}`, name);
     scripts.add(keyStep.run);
     const cache = list[restore];
     assert.match(cache.uses, pinned, name);
@@ -243,7 +247,7 @@ test('only a push to main saves the browser, once per version, and pull requests
   const list = steps('downloads');
   const resolveStep = named(list, 'chrome');
   assert.equal(resolveStep.run, named(steps('plan'), 'chrome').run);
-  assert.equal(resolveStep.if, undefined);
+  assert.equal(resolveStep.if, "inputs.test != '' || inputs.review-browsers");
   assert.equal(resolveStep.env.CHROME, '${{ inputs.chrome }}');
   const lookup = named(list, 'browser-cache');
   assert.equal(lookup.with['lookup-only'], 'true');
@@ -307,6 +311,7 @@ test('the push job installs the browser the way the shards do and saves it only 
       CHROME: '',
       VERSION: stable,
       ROOT: rootDir,
+      INSTALL: 'npm ci',
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.outputs.ready, ready, installs);

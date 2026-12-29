@@ -268,6 +268,7 @@ test('carry posts both statuses on the head and names it in a sticky summary of 
     PR: '7',
     SHA: HEAD,
     APPROVED_SHA: APPROVED,
+    REVIEWERS: '["claude","codex"]',
     RUN_URL: 'https://run/2',
   });
   assert.equal(result.status, 0, result.stderr);
@@ -332,6 +333,7 @@ function gate(env, findings = {}) {
       FORK: 'false',
       INTEGRATION: 'success',
       LINT: 'success',
+      REVIEWERS: '["claude","codex"]',
       ...env,
     },
   });
