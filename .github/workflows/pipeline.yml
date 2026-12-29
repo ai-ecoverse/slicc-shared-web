@@ -21,6 +21,9 @@ on:
       release-timeout-minutes:
         type: number
         default: 0
+      install:
+        type: string
+        default: npm ci
       lint:
         type: string
         default: npm run lint
@@ -63,6 +66,12 @@ on:
       review-browser:
         type: string
         default: npm run --if-present review:browser
+      review-browsers:
+        type: boolean
+        default: true
+      reviewers:
+        type: string
+        default: claude, codex
       review-prompt:
         type: string
         default: ''
@@ -246,7 +255,7 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          cache: ${{ startsWith(inputs.install, 'npm ci') && 'npm' || '' }}
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 2
@@ -257,12 +266,16 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          cache: ${{ startsWith(inputs.install, 'npm ci') && 'npm' || '' }}
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 5
 
-      - run: npm ci
+      - &install
+        name: Install
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: bash -eo pipefail -c "$INSTALL"
 
       - name: Lint
         env:
@@ -279,6 +292,7 @@ jobs:
       skip: ${{ steps.review.outputs.skip }}
       key: ${{ steps.unchanged.outputs.key }}
       approved-sha: ${{ steps.unchanged.outputs.sha }}
+      reviewers: ${{ steps.reviewers.outputs.reviewers }}
       claude-bots: ${{ steps.bots.outputs.claude }}
       codex-bots: ${{ steps.bots.outputs.codex }}
       bedrock: ${{ steps.bedrock.outputs.bedrock }}
@@ -318,7 +332,7 @@ jobs:
         timeout-minutes: 5
 
       - id: chrome
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && (inputs.test != '' || inputs.review-browsers)
         env:
           CHROME: ${{ inputs.chrome }}
         run: &chrome-version |
@@ -593,6 +607,24 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`);
           EOF
 
+      - id: reviewers
+        env:
+          REVIEWERS: ${{ inputs.reviewers }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          const all = ['claude', 'codex'];
+          const wanted = process.env.REVIEWERS.split(/[\s,]+/).filter(Boolean);
+          const bad = wanted.filter((name) => !all.includes(name));
+          if (bad.length || !wanted.length) {
+            console.log(`::error title=reviewers::${bad.length ? `${bad.map((name) => JSON.stringify(name)).join(', ')} is no reviewer` : 'no reviewer is named'}: list one or more of ${all.join(', ')}`);
+            process.exit(1);
+          }
+          const line = `reviewers=${JSON.stringify(all.filter((name) => wanted.includes(name)))}`;
+          console.log(line);
+          appendFileSync(process.env.GITHUB_OUTPUT, `${line}\n`);
+          EOF
+
       - id: review
         env:
           EVENT: ${{ github.event_name }}
@@ -740,7 +772,7 @@ jobs:
 
       - *node-npm-again
 
-      - run: npm ci
+      - *install
 
       - id: deploy
         name: Deploy to staging
@@ -902,7 +934,11 @@ jobs:
           LOCKS: ${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml') }}
         run: echo "key=slicc-harness-cdn-$RUNNER_OS-$LOCKS" >> "$GITHUB_OUTPUT"
 
-      - run: npm ci
+      - name: Install
+        if: inputs.test != ''
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: bash -eo pipefail -c "$INSTALL"
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -926,7 +962,7 @@ jobs:
           path: ${{ runner.temp }}/pick
 
       - id: browser
-        if: needs.plan.outputs.chrome != ''
+        if: needs.plan.outputs.chrome != '' && inputs.test != ''
         env:
           VERSION: ${{ needs.plan.outputs.chrome }}
         run: &browser-cache |
@@ -954,6 +990,7 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - name: Chrome
+        if: inputs.test != ''
         env:
           CHROME: ${{ inputs.chrome }}
         run: |
@@ -970,7 +1007,7 @@ jobs:
           curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/slicc-flaky.mjs" "https://raw.githubusercontent.com/$source/bin/slicc-flaky.mjs"
 
       - name: Integration tests
-        if: github.event_name != 'pull_request' || inputs.test-secrets == '' || github.event.pull_request.head.repo.full_name != github.repository
+        if: inputs.test != '' && (github.event_name != 'pull_request' || inputs.test-secrets == '' || github.event.pull_request.head.repo.full_name != github.repository)
         env:
           TEST: ${{ inputs.test }}
           GLOB: ${{ inputs.test-glob }}
@@ -1020,7 +1057,7 @@ jobs:
           fi
 
       - name: Integration tests
-        if: github.event_name == 'pull_request' && inputs.test-secrets != '' && github.event.pull_request.head.repo.full_name == github.repository
+        if: inputs.test != '' && github.event_name == 'pull_request' && inputs.test-secrets != '' && github.event.pull_request.head.repo.full_name == github.repository
         shell: /bin/bash -p -e {0}
         env:
           TEST: ${{ inputs.test }}
@@ -1222,7 +1259,12 @@ jobs:
 
       - *node-npm-again
 
-      - run: npm ci
+      - name: Install
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:INSTALL) { Invoke-Expression $env:INSTALL }
 
       - name: Windows tests
         env:
@@ -1526,7 +1568,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        agent: [claude, codex]
+        agent: ${{ fromJSON(needs.plan.outputs.reviewers) }}
     env:
       CLAUDE_MODEL: ${{ vars.CERT_BEDROCK_MODEL || 'global.anthropic.claude-opus-5-5' }}
       CLAUDE_FALLBACK_MODEL: ${{ vars.CERT_BEDROCK_FALLBACK_MODEL || 'global.anthropic.claude-sonnet-5-5' }}
@@ -1585,11 +1627,14 @@ jobs:
 
       - *node-again
 
-      - run: |
-          npm ci
+      - name: Install
+        env:
+          INSTALL: ${{ inputs.install }}
+        run: |
+          bash -eo pipefail -c "$INSTALL"
           mv base "$RUNNER_TEMP/base"
-          if [ -f "$RUNNER_TEMP/base/package-lock.json" ]; then
-            (cd "$RUNNER_TEMP/base" && npm ci)
+          if [ "$INSTALL" != 'npm ci' ] || [ -f "$RUNNER_TEMP/base/package-lock.json" ]; then
+            (cd "$RUNNER_TEMP/base" && bash -eo pipefail -c "$INSTALL")
           else
             echo "the base has no package-lock.json, so its tree stays uninstalled"
           fi
@@ -1611,7 +1656,7 @@ jobs:
           path: ${{ runner.temp }}/review/artifacts
 
       - id: browser
-        if: needs.plan.outputs.chrome != ''
+        if: needs.plan.outputs.chrome != '' && inputs.review-browsers
         env:
           VERSION: ${{ needs.plan.outputs.chrome }}
         run: *browser-cache
@@ -1626,7 +1671,9 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
 
       - name: Four browsers
+        if: inputs.review-browsers
         env:
+          INSTALL: ${{ inputs.install }}
           CHROME: ${{ inputs.chrome }}
           REVIEW_BROWSER: ${{ inputs.review-browser }}
           STAGING_URL: ${{ needs.deploy.outputs.url }}
@@ -1663,7 +1710,7 @@ jobs:
               for _ in $(seq 50); do curl -fs "http://127.0.0.1:$port/json/version" > /dev/null && break; sleep 0.2; done
               tree=$GITHUB_WORKSPACE
               [ "$side" = head ] || tree=$RUNNER_TEMP/base
-              if [ -f "$tree/package-lock.json" ]; then
+              if [ "$INSTALL" != 'npm ci' ] || [ -f "$tree/package-lock.json" ]; then
                 (cd "$tree" && SLICC_REVIEW_SIDE=$side SLICC_REVIEW_LINK=$link \
                   SLICC_REVIEW_CDP="http://127.0.0.1:$port" bash -eo pipefail -c "$REVIEW_BROWSER")
               else
@@ -1684,17 +1731,32 @@ jobs:
           EXTRA: ${{ inputs.review-prompt }}
           SHOTS: ${{ inputs.review-screenshots }}
           ARTIFACTS: ${{ inputs.artifacts }}
+          INSTALL: ${{ inputs.install }}
+          BROWSERS: ${{ inputs.review-browsers }}
         run: |
           mkdir -p "$RUNNER_TEMP/review/shots"
+          HEAD_IS='dependencies installed'
+          BASE_IS='dependencies installed if it has a package-lock.json; without one its browsers are bare Chrome'
+          if [ "$INSTALL" != 'npm ci' ]; then
+            HEAD_IS=${INSTALL:+"set up with: $INSTALL"}
+            HEAD_IS=${HEAD_IS:-dependencies not installed}
+            BASE_IS=$HEAD_IS
+          elif [ "$BROWSERS" != true ]; then
+            BASE_IS='dependencies installed if it has a package-lock.json'
+          fi
+          BROWSERS_ARE=
+          if [ "$BROWSERS" = true ]; then
+            BROWSERS_ARE="- $RUNNER_TEMP/review/browsers.json: four running headed Chrome instances on the virtual display $DISPLAY, reachable over CDP, one per side (head, base) and link (extension, slicc-cli). The repository's review-browser hook, if it has one, loaded each side's build into them; without one they are bare Chrome. Each also runs slicc-shared-web's harness extension, a content script on every page and frame that sets data-slicc-harness-extension, standing in for the password managers and similar extensions real users have; it is expected, not a finding. Use them to compare the head's behaviour with the base's."
+          fi
           cat > "$RUNNER_TEMP/review/prompt.txt" <<EOF
           Review pull request $PR of $REPO.
 
           The working directory holds:
-          - .: the pull request's head, dependencies installed, with full history, so git diff BASE...HEAD and git log work (BASE is the base commit: git merge-base HEAD origin/BASE_REF, or the diff in $RUNNER_TEMP/review/context/pr.diff). Your scratch files go in $RUNNER_TEMP/review, never in the checkout.
-          - $RUNNER_TEMP/base: its base, to compare with, dependencies installed if it has a package-lock.json; without one its browsers are bare Chrome.
+          - .: the pull request's head, $HEAD_IS, with full history, so git diff BASE...HEAD and git log work (BASE is the base commit: git merge-base HEAD origin/BASE_REF, or the diff in $RUNNER_TEMP/review/context/pr.diff). Your scratch files go in $RUNNER_TEMP/review, never in the checkout.
+          - $RUNNER_TEMP/base: its base, to compare with, $BASE_IS.
           - $RUNNER_TEMP/review/context/: the pull request (pr.json, pr.diff, files.txt, commits.txt, comments.json, reviews.json, review-comments.json), the repository's issues (issues.json) and recent pull requests (pulls.json). missing.txt names any the GitHub API wouldn't give; read those with gh if you need them.
           - $RUNNER_TEMP/review/integration/: the integration tests' coverage, artifacts (screenshots, CPU profiles, crash dumps, console logs) and JUnit reports, one directory per shard.
-          - $RUNNER_TEMP/review/browsers.json: four running headed Chrome instances on the virtual display $DISPLAY, reachable over CDP, one per side (head, base) and link (extension, slicc-cli). The repository's review-browser hook, if it has one, loaded each side's build into them; without one they are bare Chrome. Each also runs slicc-shared-web's harness extension, a content script on every page and frame that sets data-slicc-harness-extension, standing in for the password managers and similar extensions real users have; it is expected, not a finding. Use them to compare the head's behaviour with the base's.
+          $BROWSERS_ARE
           ${STAGING_URL:+- The service is deployed to staging at $STAGING_URL.}
           ${ARTIFACTS:+- $RUNNER_TEMP/review/artifacts/: the artifacts this run built before the pipeline (those matching $ARTIFACTS), one directory per artifact. The review-browser hook got the same path as SLICC_ARTIFACTS.}
 
@@ -1899,13 +1961,15 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - if: contains(needs.plan.outputs.reviewers, 'claude')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           name: findings-claude
           path: findings/findings-claude
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - if: contains(needs.plan.outputs.reviewers, 'codex')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           name: findings-codex
@@ -1947,13 +2011,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           R2_BASE: ${{ steps.r2.outputs.base }}
           ISSUES_TOKEN: ${{ secrets.SLICC_ISSUES_TOKEN }}
+          REVIEWERS: ${{ needs.plan.outputs.reviewers }}
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           node --input-type=module <<'EOF'
           import { readFile } from 'node:fs/promises';
-          const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GH_TOKEN, ISSUES_TOKEN, PR, SHA, RUN_URL, R2_BASE } = process.env;
+          const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GH_TOKEN, ISSUES_TOKEN, PR, SHA, RUN_URL, R2_BASE, REVIEWERS } = process.env;
           const call = async (method, path, body, token = GH_TOKEN) => {
             const res = await fetch(`${api}/${path}`, {
               method,
@@ -1979,7 +2044,7 @@ jobs:
             await send();
           };
           let failed = false;
-          for (const agent of ['claude', 'codex']) {
+          for (const agent of JSON.parse(REVIEWERS)) {
             const findings = await readFile(`findings/findings-${agent}/findings.json`, 'utf8').then(JSON.parse).catch(() => undefined);
             const uploaded = new Set((await readFile(`findings/findings-${agent}/uploaded.txt`, 'utf8').catch(() => '')).split('\n').filter(Boolean));
             const shots = (text) => text.replace(/!\[([^\]]*)\]\((?:\.\/)?shots\/([^)\s]+)\)/g, (_, alt, name) =>
@@ -2060,10 +2125,11 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           SHA: ${{ github.event.pull_request.head.sha }}
           APPROVED_SHA: ${{ needs.plan.outputs.approved-sha }}
+          REVIEWERS: ${{ needs.plan.outputs.reviewers }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           node --input-type=module <<'EOF'
-          const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GH_TOKEN, PR, SHA, APPROVED_SHA, RUN_URL } = process.env;
+          const { GITHUB_API_URL: api, GITHUB_REPOSITORY: repo, GH_TOKEN, PR, SHA, APPROVED_SHA, RUN_URL, REVIEWERS } = process.env;
           const call = async (method, path, body) => {
             const res = await fetch(`${api}/${path}`, {
               method,
@@ -2088,7 +2154,7 @@ jobs:
             return [];
           });
           const said = await pages(`repos/${repo}/issues/${PR}/comments`);
-          for (const agent of ['claude', 'codex']) {
+          for (const agent of JSON.parse(REVIEWERS)) {
             const context = `review / ${agent}`;
             const earlier = statuses.find((status) => status.context === context);
             await call('POST', `repos/${repo}/statuses/${SHA}`, {
@@ -2111,14 +2177,14 @@ jobs:
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !cancelled()
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || inputs.light-runs-on }}
     steps:
-      - if: needs.plan.outputs.review == 'true'
+      - if: needs.plan.outputs.review == 'true' && contains(needs.plan.outputs.reviewers, 'claude')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
           name: findings-claude
           path: findings/findings-claude
 
-      - if: needs.plan.outputs.review == 'true'
+      - if: needs.plan.outputs.review == 'true' && contains(needs.plan.outputs.reviewers, 'codex')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         continue-on-error: true
         with:
@@ -2136,6 +2202,7 @@ jobs:
           BEDROCK: ${{ needs.plan.outputs.bedrock }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
           INTEGRATION: ${{ needs.integration.result }}
+          REVIEWERS: ${{ needs.plan.outputs.reviewers }}
         run: |
           if [ "$LINT" != success ]; then
             echo "::error title=Review::the lint job ended with ${LINT:-no result}, so the change can't merge"
@@ -2171,8 +2238,13 @@ jobs:
             test "$INTEGRATION" = success
             exit
           fi
+          agents=$(jq -r '.[]' <<< "$REVIEWERS")
+          if [ -z "$agents" ]; then
+            echo "::error title=Review::plan named no reviewer, so the change can't merge"
+            exit 1
+          fi
           failed=0
-          for agent in claude codex; do
+          for agent in $agents; do
             verdict=$(jq -r .verdict "findings/findings-$agent/findings.json" 2>/dev/null || true)
             echo "$agent: ${verdict:-no findings}"
             [ "$verdict" = approved ] || failed=1
@@ -2231,7 +2303,7 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.release-node-version }}
-          cache: npm
+          cache: ${{ startsWith(inputs.install, 'npm ci') && 'npm' || '' }}
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 2
@@ -2241,12 +2313,12 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ inputs.release-node-version }}
-          cache: npm
+          cache: ${{ startsWith(inputs.install, 'npm ci') && 'npm' || '' }}
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
         timeout-minutes: 5
 
-      - run: npm ci
+      - *install
 
       - name: semantic-release
         shell: /bin/bash -p -e {0}
@@ -2759,6 +2831,7 @@ jobs:
           key: ${{ steps.fill.outputs.key }}
 
       - id: chrome
+        if: inputs.test != '' || inputs.review-browsers
         env:
           CHROME: ${{ inputs.chrome }}
         run: *chrome-version
@@ -2786,8 +2859,9 @@ jobs:
           CHROME: ${{ inputs.chrome }}
           VERSION: ${{ steps.chrome.outputs.version }}
           ROOT: ${{ steps.browser.outputs.root }}
+          INSTALL: ${{ inputs.install }}
         run: |
-          npm ci
+          bash -eo pipefail -c "$INSTALL"
           DEPS=
           if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then DEPS=1; fi
           npx --yes --package @ai-ecoverse/slicc-cdp slicc-cdp install-browser ${DEPS:+--with-deps} ${CHROME:+--version "$CHROME"}

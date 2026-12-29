@@ -39,11 +39,11 @@ const locks = "LOCKS: ${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml')
 const key = 'run: echo "key=slicc-harness-cdn-$RUNNER_OS-$LOCKS" >> "$GITHUB_OUTPUT"';
 const prefix = 'restore-keys: slicc-harness-cdn-${{ runner.os }}-\n';
 
-test('each shard restores the harness download cache after npm ci, keyed on the OS and the lockfiles, and saves none', () => {
+test('each shard restores the harness download cache after the install, keyed on the OS and the lockfiles, and saves none', () => {
   const shard = steps(job('test'));
   const at = (pattern) => shard.findIndex((step) => pattern.test(step));
   const keyed = at(/hashFiles\(/);
-  const install = at(/^ {6}- run: npm ci\n/);
+  const install = at(/^ {6}- name: Install\n/);
   const restored = at(restore);
   const tests = at(/- name: Integration tests/);
   assert.ok(

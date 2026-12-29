@@ -60,6 +60,7 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
       'actions/upload-artifact',
       'split',
       'bots',
+      'reviewers',
       'review',
       'unchanged',
       'flaky',
@@ -74,7 +75,7 @@ test('plan runs no pull request code: no npm ci, no caller command, so the token
       'actions/checkout',
       'actions/setup-node',
       'actions/setup-node',
-      'npm ci',
+      'Install',
       'Lint',
     ]
   );

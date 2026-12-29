@@ -109,6 +109,7 @@ async function post(findings, { issuesToken = '' } = {}) {
         ISSUES_TOKEN: issuesToken,
         R2_BASE: '',
         PR: '7',
+        REVIEWERS: '["claude","codex"]',
         SHA: '0123456789abcdef0123456789abcdef01234567',
         RUN_URL: 'https://github.test/o/r/actions/runs/1',
       },

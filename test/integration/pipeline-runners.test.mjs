@@ -93,9 +93,12 @@ test('release runs in release-environment, and after-release only when a new tag
 
 test("a caller's command fails on its first failing line, pipes included", () => {
   const calls = [
-    ...text.matchAll(/bash (?:[-\w]+ )*?-c "\$(LINT|DEPLOY|TEST|REVIEW_BROWSER|AFTER_RELEASE)"/g),
+    ...text.matchAll(
+      /bash (?:[-\w]+ )*?-c "\$(INSTALL|LINT|DEPLOY|TEST|REVIEW_BROWSER|AFTER_RELEASE)"/g
+    ),
   ];
-  assert.equal(calls.length, 6, calls.map((m) => m[0]).join());
+  assert.equal(calls.length, 11, calls.map((m) => m[0]).join());
+  assert.equal(calls.filter((m) => m[1] === 'INSTALL').length, 5);
   assert.equal(calls.filter((m) => m[1] === 'TEST').length, 2);
   for (const [call] of calls) assert.match(call, /^bash -eo pipefail -c /, call);
 });
@@ -243,7 +246,7 @@ function gate(uploaded) {
         writeFileSync(`${to}/findings.json`, JSON.stringify({ verdict: uploaded[match] }));
       }
     }
-    const run = all.find((s) => s.some((l) => l.includes('for agent in claude codex')));
+    const run = all.find((s) => s.some((l) => l.includes('for agent in $agents')));
     const script = run
       .slice(run.findIndex((l) => /^ {8}run: \|$/.test(l)) + 1)
       .map((l) => l.slice(10))
@@ -260,6 +263,7 @@ function gate(uploaded) {
         REVIEW: 'true',
         BEDROCK: 'true',
         FORK: 'false',
+        REVIEWERS: '["claude","codex"]',
       },
     });
   } finally {
@@ -435,6 +439,7 @@ function reviewBase(base) {
       GITHUB_WORKSPACE: workspace,
       GITHUB_ENV: `${temp}/env`,
       RUNNER_TEMP: temp,
+      INSTALL: 'npm ci',
       REVIEW_BROWSER: /review-browser:\n {8}type: string\n {8}default: (.+)/.exec(text)[1],
       npm_config_audit: 'false',
       npm_config_fund: 'false',
