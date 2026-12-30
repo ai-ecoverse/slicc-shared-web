@@ -1,5 +1,7 @@
 # slicc-shared-web
 
+![Sliccy, a felt ice-cream cone, bakes identical little houses in a waffle iron](https://raw.githubusercontent.com/ai-ecoverse/slicc-shared-web/main/docs/hero.webp)
+
 Configuration shared by SLICC's web repos ([slicc-bios](https://github.com/ai-ecoverse/slicc-bios), [slicc-kernel](https://github.com/ai-ecoverse/slicc-kernel), [slicc-spectrum](https://github.com/ai-ecoverse/slicc-spectrum), and whatever comes next), so a rule changes in one place. One package gives a repo its Renovate preset, linter, TypeScript base, git hooks, unit-test coverage, its whole CI and release pipeline, and a Chrome integration-test harness.
 
 ## What's in it
