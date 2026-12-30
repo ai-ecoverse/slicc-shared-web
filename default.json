@@ -131,7 +131,7 @@
       "platformAutomerge": false
     },
     {
-      "description": "semantic-release stays below 26.0.3 for now: 26.0.3 only moves its plugins from beta to their final versions, but Renovate cannot write the lockfile for it (npm refuses a package that semantic-release brings along, EALLOWREMOTE), and a plain npm install repairs the lockfile without @semantic-release/commit-analyzer, so CI stays green and the next release job fails. 26.0.2 releases fine. Remove this rule once Renovate can write that lockfile by itself.",
+      "description": "semantic-release stays below 26.0.3 for now: 26.0.3 only moves its plugins from beta to their final versions, but Renovate cannot write the lockfile for it (npm refuses a package that semantic-release brings along, EALLOWREMOTE), and a plain npm install repairs the lockfile without @semantic-release/commit-analyzer, so CI stays green and the next release job fails. 26.0.2 releases fine. Remove this rule once npm updates a 26.0.2 lockfile to 26.0.3 without dropping @semantic-release/commit-analyzer (npm ls --all --package-lock-only must exit 0 afterwards); the EALLOWREMOTE fix in npm 12.2.4 is not enough, because npm 11 and the patched npm 12 write the lockfile without that plugin.",
       "matchPackageNames": ["semantic-release"],
       "allowedVersions": "<26.0.3"
     },
