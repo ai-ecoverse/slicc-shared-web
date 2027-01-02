@@ -9,8 +9,10 @@ const roots = [['/', 'test/integration/page/']];
 const chrome = await launch({ roots });
 after(() => chrome.close());
 const artifacts = new URL('../../artifacts/crash/', import.meta.url);
+const TORN_MAPS = /crashpad\/util\/linux\/memory_map\.cc:\d+\] retry count exceeded/;
+const CRASHES = 5;
 
-test('a crashed page fails its wait in seconds', async (t) => {
+async function crash(t) {
   const page = await chrome.page(t);
   await page.goto('/');
   const started = Date.now();
@@ -20,6 +22,17 @@ test('a crashed page fails its wait in seconds', async (t) => {
     waiting,
     /^Error: Runtime\.evaluate: page renderer crashed .*at http:\/\/127\.0\.0\.1:\d+\//
   );
+  return { page, started };
+}
+
+async function remains(dir) {
+  const dumps = (await readdir(dir)).filter((file) => file.endsWith('.dmp'));
+  const stderr = await readFile(new URL('chrome-stderr.log', dir), 'utf8');
+  return { dir, dumps, stderr, torn: dumps.length === 0 && TORN_MAPS.test(stderr) };
+}
+
+test('a crashed page fails its wait in seconds', async (t) => {
+  const { page, started } = await crash(t);
   await assert.rejects(
     page.evaluate(() => 1),
     /page renderer crashed/
@@ -76,14 +89,20 @@ test('a browser crash leaves its minidump', async () => {
   assert.equal(dumps.length, 1, dumps.join());
 });
 
-test('a renderer crash leaves its minidump, and slicc-minidump prints its stack', async () => {
-  const crashed = new URL('a-crashed-page-fails-its-wait-in-seconds/', artifacts);
-  const dumps = (await readdir(crashed)).filter((file) => file.endsWith('.dmp'));
-  assert.equal(dumps.length, 1, dumps.join());
+test('a renderer crash leaves its minidump, and slicc-minidump prints its stack', async (t) => {
+  let left = await remains(new URL('a-crashed-page-fails-its-wait-in-seconds/', artifacts));
+  for (let n = 2; left.torn && n <= CRASHES; n += 1) {
+    await t.test(`crash ${n}, since crashpad read torn memory maps`, async (again) => {
+      left = { dir: (await crash(again)).page.dir };
+    });
+    left = await remains(left.dir);
+  }
+  const { dir, dumps, stderr } = left;
+  assert.equal(dumps.length, 1, `${dumps.join()}\n${stderr}`);
   const script = new URL('../../bin/slicc-minidump.mjs', import.meta.url);
   const { stdout } = await promisify(execFile)(process.execPath, [
     script.pathname,
-    new URL(dumps[0], crashed).pathname,
+    new URL(dumps[0], dir).pathname,
   ]);
   const head = stdout.slice(0, 4000);
   assert.match(stdout, /^crash: \S+/m, head);
